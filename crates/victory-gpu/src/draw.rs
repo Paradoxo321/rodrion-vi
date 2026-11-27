@@ -24,6 +24,14 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// `VICTORY_TEX_PASS_TOTAL_BUDGET=1` (default off): measures `heap_textures`
+/// time budget from the very start of `heap_textures` (including remap/due work)
+/// and coalesces overlapping remap/page-written ranges beforehand.
+pub(crate) fn tex_pass_total_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_PASS_TOTAL_BUDGET").is_some_and(|v| v == "1"))
+}
+
 /// Precomputed descriptor table metadata shared by every pipeline variant and
 /// draw (`cool_fox` `TablePlan`): avoids re-scanning `used` and `indexed` or
 /// allocating per-draw `Vec`s on every draw call.
@@ -2305,6 +2313,10 @@ impl State {
     /// in place of others, and contents changed with no descriptor write,
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
+    pub(crate) fn tex_pass_total_budget() -> bool {
+        crate::draw::tex_pass_total_budget()
+    }
+
     fn heap_textures(
         &self,
         list: &HostList,
@@ -2315,6 +2327,7 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        let pass_start = std::time::Instant::now();
         /// Bytes of texture memory staged per frame.
         // `VICTORY_TEXTURE_STAGE_MB` (or `VICTORY_TEXTURE_QUEUE_MB`) sets it, 1024 by
         // default: at 3-4 fps the fork's 192 left thousands of textures waiting for minutes.
@@ -2450,7 +2463,12 @@ impl State {
             Some((ms, bytes)) => (ms, SPENT.load(Ordering::Relaxed).saturating_add(bytes)),
             None => (span_ms, per_frame),
         };
-        let began = std::time::Instant::now();
+        let total_budget = Self::tex_pass_total_budget();
+        let began = if total_budget {
+            pass_start
+        } else {
+            std::time::Instant::now()
+        };
         for (at, (index, write)) in due.into_iter().enumerate() {
             if texture_pass_budget_hit(
                 at,
@@ -4520,5 +4538,8 @@ mod table_memo_tests {
         // Null resource has copy_of(0) == 0, so mismatched pointer 0x1234 must invalidate
         assert!(!copy_stands(Seen::Texture(0, 0x1234), 0));
         assert!(copy_stands(Seen::Texture(0, 0), 0));
+        if std::env::var_os("VICTORY_TEX_PASS_TOTAL_BUDGET").is_none() {
+            assert!(!State::tex_pass_total_budget());
+        }
     }
 }

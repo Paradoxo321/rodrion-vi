@@ -1423,11 +1423,14 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         // Taken once: the flag is set again only by another overflow.
         let all = OVERFLOWED.swap(false, Relaxed);
         if ranges.is_empty() && !all {
             return 0;
+        }
+        if !all && crate::draw::tex_pass_total_budget() {
+            coalesce_u64_ranges(&mut ranges);
         }
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
@@ -1464,9 +1467,12 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
+        }
+        if crate::draw::tex_pass_total_budget() {
+            coalesce_u64_ranges(&mut ranges);
         }
         self.slots_written_under(&ranges, frame, crate::watch::page_writes() & 2 != 0)[2]
     }
@@ -3242,9 +3248,51 @@ fn sync_tables() -> bool {
 /// [`HostHeap::mirror_copied`] left to their draws (tables' slots).
 pub(crate) static COPIED_TABLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn coalesce_u64_ranges(ranges: &mut Vec<(u64, u64)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut out_len = 0usize;
+    for i in 0..ranges.len() {
+        let (start, end) = ranges[i];
+        if start >= end {
+            continue;
+        }
+        if out_len > 0 && start <= ranges[out_len - 1].1 {
+            ranges[out_len - 1].1 = ranges[out_len - 1].1.max(end);
+        } else {
+            ranges[out_len] = (start, end);
+            out_len += 1;
+        }
+    }
+    ranges.truncate(out_len);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn is_all_zero_avx2_32(ptr: *const u8) -> bool {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_testz_si256};
+    // SAFETY: caller guarantees at least 32 readable bytes at `ptr`.
+    let v = unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) };
+    _mm256_testz_si256(v, v) != 0
+}
+
 #[inline]
 fn is_all_zero(record: &[u8]) -> bool {
     if record.len() == 32 {
+        #[cfg(target_arch = "x86_64")]
+        if crate::descriptor::sync_in_place() && has_avx2() {
+            // SAFETY: length checked to 32 bytes and AVX2 detected at runtime.
+            return unsafe { is_all_zero_avx2_32(record.as_ptr()) };
+        }
         // SAFETY: length checked to 32 bytes; unaligned u64 reads.
         unsafe {
             let p = record.as_ptr().cast::<u64>();
@@ -5080,5 +5128,26 @@ mod phase3_slim_and_queue_marks_tests {
         });
         assert_eq!(s_out, Some(888));
         assert_eq!(misses, 2);
+    }
+
+    #[test]
+    fn coalesce_u64_ranges_and_avx2_zero_check_work() {
+        use super::{coalesce_u64_ranges, is_all_zero};
+        let mut ranges = vec![(300, 400), (100, 200), (200, 250), (150, 220), (50, 50)];
+        coalesce_u64_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(100, 250), (300, 400)]);
+
+        let zeros = [0u8; 32];
+        assert!(is_all_zero(&zeros));
+        #[cfg(target_arch = "x86_64")]
+        if super::has_avx2() {
+            assert!(unsafe { super::is_all_zero_avx2_32(zeros.as_ptr()) });
+            for i in 0..32 {
+                let mut buf = [0u8; 32];
+                buf[i] = 1;
+                assert!(!is_all_zero(&buf));
+                assert!(!unsafe { super::is_all_zero_avx2_32(buf.as_ptr()) });
+            }
+        }
     }
 }

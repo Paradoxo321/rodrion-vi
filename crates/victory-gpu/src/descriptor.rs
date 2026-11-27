@@ -144,6 +144,7 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
 /// is in a shader-visible heap.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    crate::port_descriptors::mark(handle);
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
@@ -183,6 +184,43 @@ fn desc_sync_fused() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_SYNC_FUSED").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_SYNC_IN_PLACE=1` (default off): scan changed heap pages/slots directly in-place
+/// when `title_memory_reading_now` and `VirtualQuery` confirm committed RW pages (zero memcpy).
+#[cfg(any(windows, test))]
+pub(crate) fn sync_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn slice_committed(ptr: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    let mut at = ptr;
+    while at < end {
+        // SAFETY: plain out struct filled by `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer of exact size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
 #[inline]
 #[cfg(any(windows, test))]
 fn sync_wide_min(skip_tabled_pages: bool, fused: bool) -> usize {
@@ -200,10 +238,12 @@ pub(crate) fn sync_heaps() {
     let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let (mut take_us, mut scan_us, mut mirror_us) = (0u64, 0u64, 0u64);
     let (mut pages_skipped, mut bytes_saved, mut wide_calls) = (0u64, 0u64, 0u64);
-    let mut parts: Vec<(usize, usize)> = Vec::new();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let skip_tabled_pages = host::sync_skip_tabled_pages();
     let inline_mirror = skip_tabled_pages || desc_sync_fused();
+    let in_place_on = sync_in_place();
+    let frame = crate::frame::current();
+    let check_tabled = host::HostHeap::sync_check_tabled();
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -216,37 +256,63 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
-        parts.clear();
         let take_t = std::time::Instant::now();
-        for (range_from, range_end) in written.take(start as usize, end as usize) {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
+        let (parts, taken_in_check) = match crate::port_descriptors::take(start) {
+            Some(runs) => {
+                if crate::port_descriptors::ask_due(frame) {
+                    let watched = written.take(start as usize, end as usize);
+                    crate::port_descriptors::asked(&watched);
+                }
+                let check_pages = crate::port_descriptors::to_check(frame);
+                crate::port_descriptors::plan_parts(
+                    start,
+                    end,
+                    step,
+                    mirrored_count,
+                    &runs,
+                    &check_pages,
+                    crate::watch::PAGE,
+                )
             }
-        }
+            None => {
+                let mut parts: Vec<(usize, usize, bool)> = Vec::new();
+                for (range_from, range_end) in written.take(start as usize, end as usize) {
+                    let mut page = range_from & !(crate::watch::PAGE - 1);
+                    while page < range_end {
+                        parts.push((
+                            page.max(range_from),
+                            (page + crate::watch::PAGE).min(range_end),
+                            false,
+                        ));
+                        page += crate::watch::PAGE;
+                    }
+                }
+                (parts, Vec::new())
+            }
+        };
         take_us += take_t.elapsed().as_micros() as u64;
         if parts.is_empty() {
             continue;
         }
-        let frame = crate::frame::current();
-        let check_tabled = host::HostHeap::sync_check_tabled();
+        let taken_in_check = std::sync::Arc::new(taken_in_check);
         let scan_t = std::time::Instant::now();
-        let scan_chunk = move |host: &host::HostHeap,
-                               slice: &[(usize, usize)]|
-              -> (u64, u64, u64, u64, u64, u64, Vec<(u32, u64)>) {
+        let scan_chunk = {
+            let taken_in_check = taken_in_check.clone();
+            move |host: &host::HostHeap,
+                  slice: &[(usize, usize, bool)]|
+                  -> (u64, u64, u64, u64, u64, u64, Vec<(u32, u64)>) {
             let mut p_cnt = 0u64;
             let mut l_cnt = 0u64;
             let mut t_skip = 0u64;
             let mut m_inline = 0u64;
             let mut p_skip = 0u64;
             let mut b_saved = 0u64;
-            let mut page_bytes: Vec<u8> = Vec::with_capacity(crate::watch::PAGE);
+            let mut page_bytes: Vec<u8> = Vec::new();
             let mut batch: Vec<(u32, u64)> = Vec::new();
-            for &(from, to) in slice {
+            for &(from, to, is_check) in slice {
                 let full_len = to - from;
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                let (copy_from, copy_to, iter_slots) = if skip_tabled_pages {
+                let (copy_from, copy_to, iter_slots) = if skip_tabled_pages && !is_check {
                     let (sub, skipped) = host.untabled_subrange(
                         slots.start as u32,
                         slots.end as u32,
@@ -272,33 +338,62 @@ pub(crate) fn sync_heaps() {
                     (from, to, slots)
                 };
                 let len = copy_to - copy_from;
-                if page_bytes.capacity() < len {
-                    page_bytes.reserve(len - page_bytes.len());
-                }
-                // SAFETY: `plaincopy::copy` or `read_into` overwrites all `len` bytes
-                // before any byte is read on success.
-                #[allow(clippy::uninit_vec)]
-                unsafe {
-                    page_bytes.set_len(len);
-                }
-                let ok = crate::plaincopy::copy(page_bytes.as_mut_ptr(), copy_from as *const u8, len)
-                    || crate::host::read_into(copy_from as *const u8, &mut page_bytes);
-                if ok {
+                let _read_guard = if in_place_on {
+                    crate::watch::title_memory_reading_now(copy_from, len)
+                } else {
+                    None
+                };
+                let bytes: Option<&[u8]> = if _read_guard.is_some()
+                    && slice_committed(copy_from, len)
+                {
+                    // SAFETY: `_read_guard` keeps mappings stable and `slice_committed` verified RW commit.
+                    Some(unsafe { std::slice::from_raw_parts(copy_from as *const u8, len) })
+                } else {
+                    if page_bytes.capacity() < len {
+                        page_bytes.reserve(len - page_bytes.len());
+                    }
+                    // SAFETY: `plaincopy::copy` or `read_into` overwrites all `len` bytes
+                    // before any byte is read on success.
+                    #[allow(clippy::uninit_vec)]
+                    unsafe {
+                        page_bytes.set_len(len);
+                    }
+                    let ok = crate::plaincopy::copy(
+                        page_bytes.as_mut_ptr(),
+                        copy_from as *const u8,
+                        len,
+                    ) || crate::host::read_into(copy_from as *const u8, &mut page_bytes);
+                    ok.then_some(page_bytes.as_slice())
+                };
+                if let Some(buf) = bytes {
                     p_cnt += 1;
                     for index in iter_slots {
                         let handle = start + index * step;
                         let Some(at) = (handle as usize).checked_sub(copy_from) else {
                             continue;
                         };
-                        let Some(record) = page_bytes.get(at..at + step as usize) else {
+                        let Some(record) = buf.get(at..at + step as usize) else {
                             continue;
                         };
                         l_cnt += 1;
                         if host.check_copied_at(index as u32, record, frame, check_tabled, &mut t_skip) {
+                            let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+                            if is_check
+                                && !crate::port_descriptors::was_taken_in_check(
+                                    &taken_in_check,
+                                    index as u32,
+                                )
+                            {
+                                crate::port_descriptors::missed(
+                                    index as u32,
+                                    handle,
+                                    tag == VIEW_TAG,
+                                    false,
+                                );
+                            }
                             // avatarmanz 44629de2: empty/untagged records on slots
                             // that already hold nothing on the host are left alone
                             // without locking `made` or touching the driver.
-                            let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
                             if tag != VIEW_TAG && host.is_empty_slot(index as u32) {
                                 continue;
                             }
@@ -318,6 +413,7 @@ pub(crate) fn sync_heaps() {
                 }
             }
             (p_cnt, l_cnt, t_skip, m_inline, p_skip, b_saved, batch)
+        }
         };
         let wide_min = sync_wide_min(skip_tabled_pages, desc_sync_fused());
         let dirty_batch: Vec<(u32, u64)> = if wide_sync() && parts.len() >= wide_min {
@@ -333,8 +429,9 @@ pub(crate) fn sync_heaps() {
             let jobs: Vec<Box<dyn FnOnce() + Send>> = parts
                 .chunks(chunk)
                 .map(|slice| {
-                    let owned: Vec<(usize, usize)> = slice.to_vec();
+                    let owned: Vec<(usize, usize, bool)> = slice.to_vec();
                     let results = results.clone();
+                    let scan_chunk = scan_chunk.clone();
                     Box::new(move || {
                         // SAFETY: `SHADER_HEAPS` read lock stays held across `wide_run`,
                         // keeping `host` alive and immutable until all jobs finish.
@@ -445,9 +542,10 @@ pub(crate) fn sync_line(frames: f64) {
         micros as f64 / 1000.0 / frames
     );
     tracing::info!(
-        "sync_heaps breakdown (VICTORY_SYNC_SKIP_TABLED_PAGES={}, FUSED={}): take {:.2} ms, scan {:.2} ms, mirror {:.2} ms, {:.1} pages skipped ({:.2} MB copy saved), {:.1} wide_run calls/frame",
+        "sync_heaps breakdown (VICTORY_SYNC_SKIP_TABLED_PAGES={}, FUSED={}, IN_PLACE={}): take {:.2} ms, scan {:.2} ms, mirror {:.2} ms, {:.1} pages skipped ({:.2} MB copy saved), {:.1} wide_run calls/frame",
         u8::from(host::sync_skip_tabled_pages()),
         u8::from(desc_sync_fused()),
+        u8::from(sync_in_place()),
         take_us as f64 / 1000.0 / frames,
         scan_us as f64 / 1000.0 / frames,
         mirror_us as f64 / 1000.0 / frames,
@@ -502,6 +600,12 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
+        if self.memory.is_none()
+            && (self.desc.flags & SHADER_VISIBLE != 0)
+            && self.desc.kind == VIEWS_KIND
+        {
+            crate::port_descriptors::let_go(self.start);
+        }
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
@@ -705,7 +809,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1382,6 +1486,9 @@ pub(crate) extern "system" fn create_heap(
     });
     #[cfg(windows)]
     if visible {
+        if placed && desc.kind == VIEWS_KIND {
+            crate::port_descriptors::adopt(start, desc.count);
+        }
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
@@ -1705,6 +1812,9 @@ mod tests {
     fn desc_sync_fused_defaults_off_and_keeps_wide_min_4() {
         #[cfg(windows)]
         assert!(!super::desc_sync_fused());
+        if std::env::var_os("VICTORY_SYNC_IN_PLACE").is_none() {
+            assert!(!super::sync_in_place());
+        }
         assert_eq!(super::sync_wide_min(false, false), 4);
         assert_eq!(super::sync_wide_min(false, true), 4);
         assert_eq!(super::sync_wide_min(true, false), 16);

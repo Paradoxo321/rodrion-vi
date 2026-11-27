@@ -8723,6 +8723,384 @@ struct Meter {
     caption: Option<Vec<u16>>,
 }
 
+fn meter_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_METER_THREAD").is_some_and(|v| v == "1"))
+}
+
+struct MeterSnapshot {
+    frames: f64,
+    fps: f64,
+    ms: f64,
+    draws: f64,
+    log_5s: bool,
+    #[cfg(feature = "diagnostics")]
+    copy_stats_frames: u64,
+}
+
+fn meter_sender() -> &'static std::sync::mpsc::SyncSender<MeterSnapshot> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<MeterSnapshot>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MeterSnapshot>(2);
+        let _ = std::thread::Builder::new()
+            .name("victory-meter".into())
+            .spawn(move || {
+                while let Ok(snap) = rx.recv() {
+                    log_meter_snapshot(snap);
+                }
+            });
+        tx
+    })
+}
+
+fn log_meter_snapshot(s: MeterSnapshot) {
+    let frames = s.frames;
+    let fps = s.fps;
+    let ms = s.ms;
+    let draws = s.draws;
+    // Of a frame, ms preparing submissions and ms waiting for the GPU.
+    let [cpu, gpu] = [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
+        let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
+        PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+    });
+    let [back_ms, back_mb] =
+        [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
+    let dropped = crate::draw::take_dropped() as f64 / frames;
+    let indirect = crate::list::take_indirect() as f64 / frames;
+    let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
+    let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::info!(
+        "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
+    );
+    let [cbv_direct, cbv_gpu, cbv_cpu] =
+        [0, 1, 2].map(|i| crate::draw::GPU_CBV_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if cbv_direct + cbv_gpu + cbv_cpu > 0.0 {
+        tracing::info!(
+            "GPU-side CBVs per frame (VICTORY_GPU_CBV=1): {cbv_direct:.0} aligned in place, {cbv_gpu:.0} unaligned copied on GPU, {cbv_cpu:.0} CPU fills"
+        );
+    }
+    crate::shadow::direct_dma_line(frames);
+    let compute_widest = COMPUTE_GROUPS[0].swap(0, Ordering::Relaxed);
+    let compute_cut = COMPUTE_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::info!(
+        "indirect compute dispatches: the largest group count in x asked for {compute_widest} (run: at most 65535),              {compute_cut:.1} records per frame asked for more and were cut to that"
+    );
+    {
+        let [texture_us, slots, skipped] =
+            [0, 1, 2].map(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed));
+        if skipped > 0 {
+            tracing::info!(
+                "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its pass over textures picked by index; {:.0} buffer slots looked at ({:.0} unchanged skipped by record_fast)",
+                texture_us as f64 / 1e3 / frames,
+                slots as f64 / frames,
+                skipped as f64 / frames
+            );
+        } else {
+            tracing::info!(
+                "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its                  pass over textures picked by index; {:.0} buffer slots looked at by its pass over buffer views",
+                texture_us as f64 / 1e3 / frames,
+                slots as f64 / frames
+            );
+        }
+        let [plan_us, mir_us, sh_us, rng_us] =
+            [0, 1, 2, 3].map(|i| crate::draw::HEAP_PASS_BREAKDOWN_US[i].swap(0, Ordering::Relaxed));
+        if plan_us + mir_us + sh_us + rng_us > 0 {
+            tracing::info!(
+                "heap_buffer_pass breakdown per frame: plan {:.2} ms, mirror {:.2} ms (worker sum), shadow {:.2} ms (worker sum), ranges {:.2} ms",
+                plan_us as f64 / 1e3 / frames,
+                mir_us as f64 / 1e3 / frames,
+                sh_us as f64 / 1e3 / frames,
+                rng_us as f64 / 1e3 / frames,
+            );
+        }
+    }
+    crate::draw::table_memo_line(frames);
+    crate::shadow::exact_line(frames);
+    crate::shadow::root_reach_line(frames);
+    crate::port::log(frames);
+    if refresh_coalesce() {
+        let [tot, merged] =
+            [0, 1].map(|i| REFRESH_COALESCE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if tot > 0.0 {
+            tracing::info!(
+                "refresh coalesce (VICTORY_REFRESH_COALESCE=1): {tot:.1} refresh steps/frame, {merged:.1} coalesced with previous"
+            );
+        }
+    }
+    crate::descriptor::sync_line(frames);
+    crate::port_descriptors::line(frames);
+    crate::texture::backoff_line(frames);
+    if sync_heaps_smart() {
+        let [skip, ran] =
+            [0, 1].map(|i| SYNC_HEAPS_SMART_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if skip + ran > 0.0 {
+            tracing::info!(
+                "sync_heaps smart dispatch (VICTORY_SYNC_HEAPS_SMART=1) per frame: {skip:.1} skipped (no draws), {ran:.1} ran"
+            );
+        }
+    }
+    crate::descriptor::host::heap_buffer_slim_line(frames);
+    crate::descriptor::host::heap_shadow_cache_line(frames);
+    crate::descriptor::host::table_shadow_cache_line(frames);
+    crate::descriptor::host::desc_mirror_copied_line(frames);
+    crate::descriptor::host::desc_sync_buffer_fast_line(frames);
+    crate::descriptor::host::queue_marks_line(frames);
+    inplace_fast_ready_line(frames);
+    crate::pipeline::samplers_line();
+    crate::indirect::clamp_batch_line(frames);
+    {
+        let [late, now] =
+            [0, 1].map(|i| PLANE_LATE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if late > 0.0 {
+            tracing::info!(
+                "depth planes used before the pass that gives them their twin per frame: {late:.2}, given it before that use (VICTORY_PLANE_NOW=1) {now:.2}"
+            );
+        }
+    }
+    crate::watch::fast_stats_line(frames);
+    crate::watch::watch_coalesce_line(frames);
+    if readback_pool_on() {
+        let [reused, created] =
+            [0, 1].map(|i| READBACK_POOL_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if reused + created > 0.0 {
+            let pct = reused * 100.0 / (reused + created);
+            tracing::info!(
+                "readback pool (VICTORY_READBACK_POOL=1) per frame: {reused:.1} reused, {created:.1} created ({pct:.1}%)"
+            );
+        }
+    }
+    if card_steps_inplace() {
+        let [ip_ip, ip_sh, bytes, avoids] =
+            [0, 1, 2, 3].map(|i| CARD_STEPS_INPLACE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if ip_ip + ip_sh + avoids > 0.0 {
+            tracing::info!(
+                "in-place GPU card steps (VICTORY_CARD_STEPS_INPLACE=1) per frame: {ip_ip:.1} ip->ip, {ip_sh:.1} ip->shadow+rb ({:.1} KiB), {avoids:.1} WHY_READ avoids",
+                bytes / 1024.0,
+            );
+        }
+    }
+    crate::tiled::fast_sync_line(frames);
+    {
+        let [sc, kept, flushed, tex_kept] =
+            [0, 1, 2, 3].map(|i| BATCH_RANGE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if sc > 0.0 {
+            tracing::info!(
+                "batch Step::Copy per frame (VICTORY_BATCH_RANGE_FLUSH={}): {sc:.1} copies, {kept:.1} refreshes kept coalesced, {flushed:.1} flushed on overlap, {tex_kept:.1} textures kept cached",
+                u8::from(batch_range_flush()),
+            );
+        }
+    }
+    {
+        let [gpu_copies, gpu_bytes, skipped_dst, inflight_hits] = [0, 1, 2, 3]
+            .map(|i| crate::list::COPY_ON_GPU_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if gpu_copies + skipped_dst + inflight_hits > 0.0 {
+            tracing::info!(
+                "copy_buffer_region on GPU per frame (VICTORY_COPY_ON_GPU={}, INFLIGHT={}): {gpu_copies:.1} GPU readbacks ({:.1} KiB, {inflight_hits:.1} in-flight), {skipped_dst:.1} kept CPU (dst shadowed)",
+                u8::from(crate::list::copy_on_gpu()),
+                u8::from(crate::list::copy_on_gpu_inflight()),
+                gpu_bytes / 1024.0,
+            );
+        }
+    }
+    {
+        let [rb, s2s, bytes, declined, avoided] = [0, 1, 2, 3, 4].map(|i| {
+            crate::list::COPY_ON_GPU_SUBMIT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames
+        });
+        if rb + s2s + declined + avoided > 0.0 {
+            tracing::info!(
+                "submit-time GPU copy offload per frame (VICTORY_COPY_ON_GPU_SUBMIT={}, max={} KiB): {rb:.1} readback, {s2s:.1} s2s ({:.1} KiB), {declined:.1} declined, {avoided:.1} WHY_READ settles avoided",
+                u8::from(crate::list::copy_on_gpu_submit()),
+                crate::list::copy_on_gpu_submit_max_bytes() / 1024,
+                bytes / 1024.0,
+            );
+        }
+    }
+    late_line(frames);
+    card_clock_line(frames, ms);
+    crate::shadow::back_line(frames);
+    {
+        let [passes, pieces, compares] =
+            [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if passes + compares > 0.0 {
+            tracing::info!(
+                "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
+                 ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                if rehash_runs() { "on" } else { "off" }
+            );
+        }
+    }
+    {
+        let [own, asking, still, all] = [0, 1, 2, 3]
+            .map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        if all >= 1.0 {
+            tracing::info!(
+                "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
+                 is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
+                 hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+            );
+        }
+        let [through, left] =
+            [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if through + left > 0.0 {
+            tracing::info!(
+                "texture refreshes that did not wait for title memory to hold still, per frame (VICTORY_TEXTURE_NO_WAIT=1): \
+                 {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there)"
+            );
+        }
+        let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
+            crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
+        });
+        if changes > 0.0 {
+            tracing::info!(
+                "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place, \
+                 {under_way:.1} ms under way (each holds {}; VICTORY_MAPPING_RANGES=0 holds all of title memory)",
+                if crate::watch::by_range() { "the bytes it changes" } else { "all of title memory" }
+            );
+        }
+    }
+    {
+        let [copies, joined] =
+            [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if copies > 0.0 {
+            tracing::info!(
+                "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
+                 (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
+                if join_copies() { "on" } else { "off" }
+            );
+        }
+    }
+    let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
+    let picked_ms =
+        crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+    let [twin_to_depth, twin_to_colour] =
+        [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let card = crate::shadow::card_stats();
+    #[cfg(feature = "diagnostics")]
+    let slow = crate::watch::slow_asks();
+    #[cfg(feature = "diagnostics")]
+    let drops = crate::pipeline::take_drops();
+    if s.log_5s {
+        tracing::info!(
+            "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
+            crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+        );
+        crate::tiles::status();
+        {
+            let [queued, due, away, partly, oldest] =
+                [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
+            let [same, parts, tails] =
+                [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
+                 {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
+                 the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
+                 as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
+                 {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
+                 {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
+                 {} made slots found unmapped and made null",
+                crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
+                crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
+                crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
+                crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
+                crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
+                crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
+                crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
+                crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+            );
+        }
+        {
+            let mode = crate::watch::page_writes();
+            let [writes, bytes, guarded, plain] =
+                [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
+            let [kept, dropped, slots, uploaded] =
+                [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
+                bytes >> 20,
+                if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
+                if mode & 4 != 0 { "told as well" } else { "counted only" },
+                if mode & 2 != 0 { "made due again" } else { "left as they were" }
+            );
+        }
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(
+            "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
+            slow[0] as f64 / frames,
+            slow[1] as f64 / 1e3 / frames,
+            slow[2] as f64 / 1e3
+        );
+        if crate::shadow::cards() {
+            let per_frame = |i: usize| card[i] as f64 / frames;
+            tracing::info!(
+                "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
+                 {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
+                 ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                card[7],
+                card[8] >> 20,
+                card[9] >> 20,
+                per_frame(0) / 1e6,
+                per_frame(1),
+                per_frame(2),
+                per_frame(3),
+                per_frame(4) / 1e6,
+                per_frame(5),
+                per_frame(6) / 1e3
+            );
+        }
+        tracing::info!(
+            "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+             {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+             GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+             dropped {dropped:.0} without a host pipeline ({making} being made) and \
+             {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+             textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
+             {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+            picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
+            picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
+            picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
+            picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
+            du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
+            du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
+            du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
+            du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+            refused = format!(
+                "{}; depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+                crate::resource::TWINS[0].load(Ordering::Relaxed),
+                crate::resource::TWINS[1].load(Ordering::Relaxed),
+                crate::resource::PLANES[1].load(Ordering::Relaxed),
+                crate::resource::PLANES[2].load(Ordering::Relaxed)
+            ),
+            making = crate::pipeline::making(),
+            placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
+            objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
+        );
+        crate::list::thin::line(frames);
+        let (p_heaps, p_total, p_free) = crate::placement::stats();
+        if p_heaps > 0 {
+            tracing::info!(
+                heaps = p_heaps,
+                total_mb = p_total >> 20,
+                free_mb = p_free >> 20,
+                "placement texture heaps (VICTORY_PLACEMENT_HEAPS=1)"
+            );
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::log(s.copy_stats_frames as f64);
+            for (why, n) in drops.iter().take(40) {
+                tracing::info!(
+                    "dropped {:.1}/frame without a host pipeline: {why}",
+                    *n as f64 / frames
+                );
+            }
+        }
+    }
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -8760,347 +9138,27 @@ impl Meter {
         FRAME_RATE[0].store((fps * 10.0) as u32, Ordering::Relaxed);
         FRAME_RATE[1].store(draws as u32, Ordering::Relaxed);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
-        let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
-        let indirect = crate::list::take_indirect() as f64 / frames;
-        let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
-        let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
-        tracing::info!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
-        );
-        let [cbv_direct, cbv_gpu, cbv_cpu] =
-            [0, 1, 2].map(|i| crate::draw::GPU_CBV_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-        if cbv_direct + cbv_gpu + cbv_cpu > 0.0 {
-            tracing::info!(
-                "GPU-side CBVs per frame (VICTORY_GPU_CBV=1): {cbv_direct:.0} aligned in place, {cbv_gpu:.0} unaligned copied on GPU, {cbv_cpu:.0} CPU fills"
-            );
-        }
-        crate::shadow::direct_dma_line(frames);
-        let compute_widest = COMPUTE_GROUPS[0].swap(0, Ordering::Relaxed);
-        let compute_cut = COMPUTE_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
-        tracing::info!(
-            "indirect compute dispatches: the largest group count in x asked for {compute_widest} (run: at most 65535),              {compute_cut:.1} records per frame asked for more and were cut to that"
-        );
-        {
-            let [texture_us, slots, skipped] = [0, 1, 2].map(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed));
-            if skipped > 0 {
-                tracing::info!(
-                    "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its pass over textures picked by index; {:.0} buffer slots looked at ({:.0} unchanged skipped by record_fast)",
-                    texture_us as f64 / 1e3 / frames,
-                    slots as f64 / frames,
-                    skipped as f64 / frames
-                );
-            } else {
-                tracing::info!(
-                    "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its                  pass over textures picked by index; {:.0} buffer slots looked at by its pass over buffer views",
-                    texture_us as f64 / 1e3 / frames,
-                    slots as f64 / frames
-                );
-            }
-            let [plan_us, mir_us, sh_us, rng_us] =
-                [0, 1, 2, 3].map(|i| crate::draw::HEAP_PASS_BREAKDOWN_US[i].swap(0, Ordering::Relaxed));
-            if plan_us + mir_us + sh_us + rng_us > 0 {
-                tracing::info!(
-                    "heap_buffer_pass breakdown per frame: plan {:.2} ms, mirror {:.2} ms (worker sum), shadow {:.2} ms (worker sum), ranges {:.2} ms",
-                    plan_us as f64 / 1e3 / frames,
-                    mir_us as f64 / 1e3 / frames,
-                    sh_us as f64 / 1e3 / frames,
-                    rng_us as f64 / 1e3 / frames,
-                );
-            }
-        }
-        crate::draw::table_memo_line(frames);
-        crate::shadow::exact_line(frames);
-        crate::shadow::root_reach_line(frames);
-        crate::port::log(frames);
-        if refresh_coalesce() {
-            let [tot, merged] = [0, 1].map(|i| REFRESH_COALESCE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if tot > 0.0 {
-                tracing::info!(
-                    "refresh coalesce (VICTORY_REFRESH_COALESCE=1): {tot:.1} refresh steps/frame, {merged:.1} coalesced with previous"
-                );
-            }
-        }
-        crate::descriptor::sync_line(frames);
-        if sync_heaps_smart() {
-            let [skip, ran] =
-                [0, 1].map(|i| SYNC_HEAPS_SMART_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if skip + ran > 0.0 {
-                tracing::info!(
-                    "sync_heaps smart dispatch (VICTORY_SYNC_HEAPS_SMART=1) per frame: {skip:.1} skipped (no draws), {ran:.1} ran"
-                );
-            }
-        }
-        crate::descriptor::host::heap_buffer_slim_line(frames);
-        crate::descriptor::host::heap_shadow_cache_line(frames);
-        crate::descriptor::host::table_shadow_cache_line(frames);
-        crate::descriptor::host::desc_mirror_copied_line(frames);
-        crate::descriptor::host::desc_sync_buffer_fast_line(frames);
-        crate::descriptor::host::queue_marks_line(frames);
-        inplace_fast_ready_line(frames);
-        crate::pipeline::samplers_line();
-        crate::indirect::clamp_batch_line(frames);
-        {
-            let [late, now] =
-                [0, 1].map(|i| PLANE_LATE[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if late > 0.0 {
-                tracing::info!(
-                    "depth planes used before the pass that gives them their twin per frame: {late:.2}, given it before that use (VICTORY_PLANE_NOW=1) {now:.2}"
-                );
-            }
-        }
-        crate::watch::fast_stats_line(frames);
-        crate::watch::watch_coalesce_line(frames);
-        if readback_pool_on() {
-            let [reused, created] =
-                [0, 1].map(|i| READBACK_POOL_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if reused + created > 0.0 {
-                let pct = reused * 100.0 / (reused + created);
-                tracing::info!(
-                    "readback pool (VICTORY_READBACK_POOL=1) per frame: {reused:.1} reused, {created:.1} created ({pct:.1}%)"
-                );
-            }
-        }
-        if card_steps_inplace() {
-            let [ip_ip, ip_sh, bytes, avoids] =
-                [0, 1, 2, 3].map(|i| CARD_STEPS_INPLACE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if ip_ip + ip_sh + avoids > 0.0 {
-                tracing::info!(
-                    "in-place GPU card steps (VICTORY_CARD_STEPS_INPLACE=1) per frame: {ip_ip:.1} ip->ip, {ip_sh:.1} ip->shadow+rb ({:.1} KiB), {avoids:.1} WHY_READ avoids",
-                    bytes / 1024.0,
-                );
-            }
-        }
-        crate::tiled::fast_sync_line(frames);
-        {
-            let [sc, kept, flushed, tex_kept] =
-                [0, 1, 2, 3].map(|i| BATCH_RANGE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if sc > 0.0 {
-                tracing::info!(
-                    "batch Step::Copy per frame (VICTORY_BATCH_RANGE_FLUSH={}): {sc:.1} copies, {kept:.1} refreshes kept coalesced, {flushed:.1} flushed on overlap, {tex_kept:.1} textures kept cached",
-                    u8::from(batch_range_flush()),
-                );
-            }
-        }
-        {
-            let [gpu_copies, gpu_bytes, skipped_dst, inflight_hits] = [0, 1, 2, 3].map(|i| {
-                crate::list::COPY_ON_GPU_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames
-            });
-            if gpu_copies + skipped_dst + inflight_hits > 0.0 {
-                tracing::info!(
-                    "copy_buffer_region on GPU per frame (VICTORY_COPY_ON_GPU={}, INFLIGHT={}): {gpu_copies:.1} GPU readbacks ({:.1} KiB, {inflight_hits:.1} in-flight), {skipped_dst:.1} kept CPU (dst shadowed)",
-                    u8::from(crate::list::copy_on_gpu()),
-                    u8::from(crate::list::copy_on_gpu_inflight()),
-                    gpu_bytes / 1024.0,
-                );
-            }
-        }
-        {
-            let [rb, s2s, bytes, declined, avoided] = [0, 1, 2, 3, 4].map(|i| {
-                crate::list::COPY_ON_GPU_SUBMIT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames
-            });
-            if rb + s2s + declined + avoided > 0.0 {
-                tracing::info!(
-                    "submit-time GPU copy offload per frame (VICTORY_COPY_ON_GPU_SUBMIT={}, max={} KiB): {rb:.1} readback, {s2s:.1} s2s ({:.1} KiB), {declined:.1} declined, {avoided:.1} WHY_READ settles avoided",
-                    u8::from(crate::list::copy_on_gpu_submit()),
-                    crate::list::copy_on_gpu_submit_max_bytes() / 1024,
-                    bytes / 1024.0,
-                );
-            }
-        }
-        late_line(frames);
-        card_clock_line(frames, ms);
-        crate::shadow::back_line(frames);
-        {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if passes + compares > 0.0 {
-                tracing::info!(
-                    "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
-                    if rehash_runs() { "on" } else { "off" }
-                );
-            }
-        }
-        {
-            let [own, asking, still, all] =
-                [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-            if all >= 1.0 {
-                tracing::info!(
-                    "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
-                     is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
-                     hold still (the runtime remapping it); the rest is reading, hashing and detiling"
-                );
-            }
-            let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if through + left > 0.0 {
-                tracing::info!(
-                    "texture refreshes that did not wait for title memory to hold still, per frame (VICTORY_TEXTURE_NO_WAIT=1): \
-                     {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there)"
-                );
-            }
-            let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
-                crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
-            });
-            if changes > 0.0 {
-                tracing::info!(
-                    "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place, \
-                     {under_way:.1} ms under way (each holds {}; VICTORY_MAPPING_RANGES=0 holds all of title memory)",
-                    if crate::watch::by_range() { "the bytes it changes" } else { "all of title memory" }
-                );
-            }
-        }
-        {
-            let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if copies > 0.0 {
-                tracing::info!(
-                    "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
-                     (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
-                    if join_copies() { "on" } else { "off" }
-                );
-            }
-        }
-        // Passes over the heap's buffer views for shaders that pick them by index.
-        let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
-        let picked_ms =
-            crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
-        // Copies between depth textures and their colour twins, each way.
-        let [twin_to_depth, twin_to_colour] =
-            [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-        // Depth planes drawn from their twins.
-        let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
-        // Copies in the card's memory (`crate::shadow::cards`).
-        let card = crate::shadow::card_stats();
-        #[cfg(feature = "diagnostics")]
-        let slow = crate::watch::slow_asks();
-        // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
-        let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+        let log_5s = self.logged.elapsed() >= std::time::Duration::from_secs(5);
+        if log_5s {
             self.logged = std::time::Instant::now();
-            tracing::info!(
-                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
-                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
-            );
-            crate::tiles::status();
-            {
-                let [queued, due, away, partly, oldest] =
-                    [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
-                let [same, parts, tails] =
-                    [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
-                tracing::info!(
-                    "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
-                     {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
-                     the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
-                     as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
-                     {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
-                     {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                     {} made slots found unmapped and made null",
-                    crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
-                    crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
-                    crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
-                );
-            }
-            {
-                let mode = crate::watch::page_writes();
-                let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
-                let [kept, dropped, slots, uploaded] =
-                    [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
-                tracing::info!(
-                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
-                    bytes >> 20,
-                    if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
-                    if mode & 4 != 0 { "told as well" } else { "counted only" },
-                    if mode & 2 != 0 { "made due again" } else { "left as they were" }
-                );
-            }
+        }
+        let snap = MeterSnapshot {
+            frames,
+            fps,
+            ms,
+            draws,
+            log_5s,
             #[cfg(feature = "diagnostics")]
-            tracing::info!(
-                "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                slow[0] as f64 / frames,
-                slow[1] as f64 / 1e3 / frames,
-                slow[2] as f64 / 1e3
-            );
-            if crate::shadow::cards() {
-                let per_frame = |i: usize| card[i] as f64 / frames;
-                tracing::info!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
-                     {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
-                    card[7],
-                    card[8] >> 20,
-                    card[9] >> 20,
-                    per_frame(0) / 1e6,
-                    per_frame(1),
-                    per_frame(2),
-                    per_frame(3),
-                    per_frame(4) / 1e6,
-                    per_frame(5),
-                    per_frame(6) / 1e3
-                );
-            }
-            tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
-                 textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
-                picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
-                picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
-                picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
-                picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
-                du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
-                du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
-                du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
-                du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
-                refused = format!(
-                    "{}; depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
-                    crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
-                    crate::resource::TWINS[0].load(Ordering::Relaxed),
-                    crate::resource::TWINS[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[2].load(Ordering::Relaxed)
-                ),
-                making = crate::pipeline::making(),
-                placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
-            );
-            crate::list::thin::line(frames);
-            let (p_heaps, p_total, p_free) = crate::placement::stats();
-            if p_heaps > 0 {
-                tracing::info!(
-                    heaps = p_heaps,
-                    total_mb = p_total >> 20,
-                    free_mb = p_free >> 20,
-                    "placement texture heaps (VICTORY_PLACEMENT_HEAPS=1)"
-                );
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                for (why, n) in drops.iter().take(40) {
-                    tracing::info!(
-                        "dropped {:.1}/frame without a host pipeline: {why}",
-                        *n as f64 / frames
-                    );
-                }
-            }
+            copy_stats_frames: if log_5s {
+                std::mem::take(&mut self.copy_stats_frames)
+            } else {
+                0
+            },
+        };
+        if meter_thread_on() {
+            let _ = meter_sender().try_send(snap);
+        } else {
+            log_meter_snapshot(snap);
         }
         if self.caption.is_none() {
             // The window's own text, read without a message.
@@ -10457,5 +10515,8 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn plane_now_defaults_off() {
         assert!(!super::plane_now());
+        if std::env::var_os("VICTORY_METER_THREAD").is_none() {
+            assert!(!super::meter_thread_on());
+        }
     }
 }

@@ -2342,6 +2342,9 @@ fn install() {
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
         if open(&mut g, at, at + 1) {
+            // SAFETY: context record is valid during exception dispatch.
+            let rip = unsafe { (*(*info).ContextRecord).Rip as usize };
+            crate::port_descriptors::faulted(at, rip);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             return EXCEPTION_CONTINUE_EXECUTION;

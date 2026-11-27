@@ -81,10 +81,36 @@ pub fn run(
         Unimplemented::Trap => UnimplementedPolicy::Trap,
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
     };
+    struct Port2Resolver<'a, R> {
+        inner: &'a R,
+    }
+
+    impl<R: victory_loader::ImportResolver> victory_loader::ImportResolver for Port2Resolver<'_, R> {
+        fn resolve(
+            &self,
+            dll: &str,
+            symbol: &victory_pe::ImportSymbol,
+        ) -> victory_loader::Resolution {
+            match self.inner.resolve(dll, symbol) {
+                victory_loader::Resolution::Found { address, provenance } => {
+                    let address = match symbol {
+                        victory_pe::ImportSymbol::Name { name, .. } => {
+                            victory_gpu::port_descriptors::import(name, address)
+                        }
+                        victory_pe::ImportSymbol::Ordinal(_) => address,
+                    };
+                    victory_loader::Resolution::Found { address, provenance }
+                }
+                victory_loader::Resolution::Missing => victory_loader::Resolution::Missing,
+            }
+        }
+    }
+
     let with_dlls = WithTitleDlls {
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_port2 = Port2Resolver { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -98,13 +124,33 @@ pub fn run(
         }
     };
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        show(name, dll.bind_imports(&with_port2, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&with_port2, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
+    }
+    if victory_gpu::port_descriptors::on() {
+        // SAFETY: image is mapped and no title thread is running yet.
+        let results = unsafe {
+            victory_loader::descriptor_sites::apply(
+                image.base(),
+                image.info().size_of_image as usize,
+                victory_gpu::port_descriptors::marks_address(),
+                &victory_loader::descriptor_sites::SITES,
+            )
+        };
+        let patched = results
+            .iter()
+            .filter(|&&r| r == victory_loader::descriptor_sites::Hooked::Done)
+            .count();
+        victory_gpu::port_descriptors::hooked(
+            image.base(),
+            image.info().size_of_image as usize,
+            patched,
+        );
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));

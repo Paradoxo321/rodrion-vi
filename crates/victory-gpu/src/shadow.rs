@@ -2154,6 +2154,39 @@ fn changed_spans_256(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+fn under_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNDER_FUSED").is_some_and(|v| v == "1"))
+}
+
+fn for_each_changed_run_mut(
+    now: &[u8],
+    was: &mut [u8],
+    mut put: impl FnMut(usize, &mut [u8]),
+) {
+    let n = now.len().min(was.len());
+    let mut i = 0;
+    while i < n {
+        while i + 32 <= n && now[i..i + 32] == was[i..i + 32] {
+            i += 32;
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        put(first, &mut was[first..i]);
+    }
+}
+
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
@@ -2162,7 +2195,6 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
-        // Equal bytes, 32 at a time (4x u64, auto-vectorized to AVX2/SSE2).
         while i + 32 <= n && now[i..i + 32] == was[i..i + 32] {
             i += 32;
         }
@@ -2298,6 +2330,24 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn under_fused_defaults_off_and_matches_changed_runs() {
+        if std::env::var_os("VICTORY_UNDER_FUSED").is_none() {
+            assert!(!super::under_fused());
+        }
+        let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
+        for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 32, 64, 65, 299]] {
+            let mut now = was.clone();
+            for &at in &changes {
+                now[at] ^= 0x41;
+            }
+            let mut held_copy = was.clone();
+            let mut streamed = Vec::new();
+            super::for_each_changed_run_mut(&now, &mut held_copy, |at, dst| streamed.push((at, dst.len())));
+            assert_eq!(streamed, changed_runs(&now, &was));
+        }
     }
 }
 
@@ -3365,19 +3415,41 @@ impl Shadow {
                     // which only the submitting thread writes (and immutable
                     // once promoted from direct-DMA).
                     let held = unsafe { std::slice::from_raw_parts_mut(data.add(at), n) };
-                    let mut runs = changed_runs(title, held);
-                    if merge_dwords() {
-                        runs = dword_runs(runs, lo, n);
-                    }
-                    if runs.len() > *runs_left {
-                        return true;
-                    }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    if under_fused() && !merge_dwords() {
+                        let mut abort = false;
+                        for_each_changed_run_mut(title, held, |r, dst| {
+                            if abort {
+                                return;
+                            }
+                            if *runs_left == 0 {
+                                abort = true;
+                                return;
+                            }
+                            let m = dst.len();
+                            *runs_left -= 1;
+                            dst.copy_from_slice(&title[r..r + m]);
+                            self.card_changed(at + r, at + r + m);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        });
+                        if abort {
+                            return true;
+                        }
+                    } else {
+                        let mut runs = changed_runs(title, held);
+                        if merge_dwords() {
+                            runs = dword_runs(runs, lo, n);
+                        }
+                        if runs.len() > *runs_left {
+                            return true;
+                        }
+                        *runs_left -= runs.len();
+                        for (r, m) in runs {
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            self.card_changed(at + r, at + r + m);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
@@ -3387,16 +3459,31 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
-                        // SAFETY: inside the copy's mapping (or 64 KiB tile). The card may be
-                        // writing the copy beside these bytes; they are
-                        // written here and nothing around them.
-                        if let Some(dst) = self.piece_ptr(at + r) {
-                            unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), dst, m) };
+                    if under_fused() {
+                        for_each_changed_run_mut(title, held, |r, dst_held| {
+                            let m = dst_held.len();
+                            // SAFETY: inside the copy's mapping (or 64 KiB tile). The card may be
+                            // writing the copy beside these bytes; they are
+                            // written here and nothing around them.
+                            if let Some(dst) = self.piece_ptr(at + r) {
+                                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), dst, m) };
+                            }
+                            dst_held.copy_from_slice(&title[r..r + m]);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        });
+                    } else {
+                        for (r, m) in changed_runs(title, held) {
+                            // SAFETY: inside the copy's mapping (or 64 KiB tile). The card may be
+                            // writing the copy beside these bytes; they are
+                            // written here and nothing around them.
+                            if let Some(dst) = self.piece_ptr(at + r) {
+                                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), dst, m) };
+                            }
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
                         }
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
                     }
                 }
                 drop(before);

@@ -23,6 +23,8 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
+pub mod descriptor_sites;
 mod crash;
 mod movies;
 pub mod prepare;

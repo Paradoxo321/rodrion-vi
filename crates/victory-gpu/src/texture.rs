@@ -119,6 +119,38 @@ fn fast_hash64(bytes: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
+/// `VICTORY_TEX_STATIC_BACKOFF=1` (default off): exponentially backs off periodic
+/// full-texture CPU hashes when a guarded texture proves unchanged across turns
+/// (e.g. `hash_every * 2^k` up to `8x`, resetting immediately on any guard write or hash diff).
+pub(crate) fn tex_static_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_STATIC_BACKOFF").is_some_and(|v| v == "1"))
+}
+
+static TEX_BACKOFF_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[inline]
+fn next_backoff_interval(hash_every: u64, stable_hashes: u32) -> u64 {
+    hash_every.saturating_mul(1u64 << stable_hashes.min(3))
+}
+
+pub(crate) fn backoff_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !tex_static_backoff() {
+        return;
+    }
+    let [skipped, unchanged, changed] = [0, 1, 2].map(|i| TEX_BACKOFF_STATS[i].swap(0, Relaxed));
+    if skipped + unchanged + changed > 0 {
+        tracing::info!(
+            "texture static backoff (VICTORY_TEX_STATIC_BACKOFF=1) per frame: {:.1} re-hashes skipped, {:.1} unchanged (backed off), {:.1} changed (reset)",
+            skipped as f64 / frames,
+            unchanged as f64 / frames,
+            changed as f64 / frames,
+        );
+    }
+}
+
 #[derive(Default)]
 struct Last {
     hash: Option<u64>,
@@ -127,6 +159,10 @@ struct Last {
     partial: Option<u64>,
     /// Memory is known not to be write-watched (avoids repeated kernel checks).
     unwatched: bool,
+    /// Consecutive periodic full-texture hashes that found identical bytes.
+    stable_hashes: u32,
+    /// Earliest frame at which the next periodic hash is allowed when backoff is active.
+    next_hash_frame: u64,
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -1043,22 +1079,38 @@ impl Staging {
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let hash_every = *HASH_EVERY.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_HASH_EVERY")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(8)
+        });
+        let frame = crate::frame::current();
+        let backoff = tex_static_backoff();
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let hash_every = *HASH_EVERY.get_or_init(|| {
-                std::env::var("VICTORY_TEXTURE_HASH_EVERY")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .filter(|&n| n > 0)
-                    .unwrap_or(8)
-            });
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
-            let turn = crate::frame::current().wrapping_add((start >> 16) as u64).is_multiple_of(hash_every);
-            if unwritten && !turn {
-                return 0;
+            if unwritten {
+                if backoff {
+                    if last.next_hash_frame == 0 {
+                        let phase = ((start >> 16) as u64) % hash_every;
+                        last.next_hash_frame =
+                            frame.saturating_add(hash_every.saturating_sub(phase).max(1));
+                    }
+                    if frame < last.next_hash_frame {
+                        TEX_BACKOFF_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return 0;
+                    }
+                } else if !frame.wrapping_add((start >> 16) as u64).is_multiple_of(hash_every) {
+                    return 0;
+                }
+            } else if backoff {
+                last.stable_hashes = 0;
+                last.next_hash_frame = 0;
             }
         }
         // From here on the texture's memory may be read in place. Held until
@@ -1123,7 +1175,20 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    if backoff {
+                        last.stable_hashes = last.stable_hashes.saturating_add(1);
+                        last.next_hash_frame =
+                            frame.saturating_add(next_backoff_interval(hash_every, last.stable_hashes));
+                        TEX_BACKOFF_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     return size;
+                }
+                if backoff {
+                    if last.hash.is_some() {
+                        TEX_BACKOFF_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    last.stable_hashes = 0;
+                    last.next_hash_frame = frame.saturating_add(hash_every);
                 }
                 last.hash = Some(hash);
                 self.detile(tiled);
@@ -1139,7 +1204,20 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            if backoff {
+                last.stable_hashes = last.stable_hashes.saturating_add(1);
+                last.next_hash_frame =
+                    frame.saturating_add(next_backoff_interval(hash_every, last.stable_hashes));
+                TEX_BACKOFF_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return size;
+        }
+        if backoff {
+            if last.hash.is_some() {
+                TEX_BACKOFF_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            last.stable_hashes = 0;
+            last.next_hash_frame = frame.saturating_add(hash_every);
         }
         last.hash = Some(hash);
         self.detile(tiled);
@@ -1682,5 +1760,17 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+
+    #[test]
+    fn tex_static_backoff_defaults_off_and_scales_exponentially() {
+        if std::env::var_os("VICTORY_TEX_STATIC_BACKOFF").is_none() {
+            assert!(!super::tex_static_backoff());
+        }
+        assert_eq!(super::next_backoff_interval(64, 0), 64);
+        assert_eq!(super::next_backoff_interval(64, 1), 128);
+        assert_eq!(super::next_backoff_interval(64, 2), 256);
+        assert_eq!(super::next_backoff_interval(64, 3), 512);
+        assert_eq!(super::next_backoff_interval(64, 4), 512);
     }
 }
