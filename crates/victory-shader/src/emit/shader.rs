@@ -196,6 +196,26 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
+/// bytes — a table's as a raw buffer SRV (16-byte aligned) and a root one as a root SRV
+/// (`ROOT_CBV_SPACE`, 4-byte aligned) — so the host can bind title memory directly without
+/// 256-byte alignment copies on every draw. Part of translation: `build.rs` automatically
+/// includes `VICTORY_PORT_CBV` in `VICTORY_SHADER_SWITCHES` for the shader cache key.
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,

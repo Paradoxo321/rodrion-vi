@@ -3466,6 +3466,34 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let sz = u64::from(size);
+                        if crate::port_cbv::on() {
+                            if sz > 0
+                                && let Some(shadow) = crate::shadow::find(address, sz)
+                            {
+                                let gpu = shadow.gpu(address);
+                                if shadow.in_place() {
+                                    if host.constant_raw_at(index, &shadow.buffer, gpu, size) {
+                                        crate::port_cbv::in_place(size);
+                                        continue;
+                                    }
+                                } else if shadow.left(address) >= sz {
+                                    shadow.refresh(list, address, sz);
+                                    list.buffer_state(&shadow.buffer, crate::host::BUFFER_READ);
+                                    if host.constant_raw_at(index, &shadow.buffer, gpu, size) {
+                                        crate::port_cbv::shadowed(size);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some((buf, gpu)) = list.fill_scratch_res(address as *const u8, sz)
+                                && host.constant_raw_at(index, &buf, gpu, size)
+                            {
+                                crate::port_cbv::scratch_fallback();
+                                continue;
+                            }
+                            host.make_null_buffer(index);
+                            continue;
+                        }
                         let aligned_sz = sz.max(1).next_multiple_of(256);
                         if gpu_cbv_enabled()
                             && sz > 0

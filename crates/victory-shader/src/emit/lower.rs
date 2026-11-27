@@ -6280,6 +6280,12 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if let Some(h) = self.constants_raw(site, src)? {
+            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let constant = match addr {
             V::Const(_)
@@ -6747,6 +6753,62 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`, [`super::shader::constants_raw`]):
+    /// returns the raw SRV handle through which a constant buffer `src` should
+    /// be read, or `None` to fall back to classic `cbufferLoadLegacy`.
+    ///
+    /// - Root CBVs (`RootType::Descriptor`) become root SRVs `t<slot>` in
+    ///   [`super::shader::ROOT_CBV_SPACE`] (4-byte aligned, zero copy).
+    /// - Table CBVs (`RootType::Table`, always allocated in dedicated dynamic
+    ///   table slots by `victory-gpu`) become raw buffer SRVs `(11, 0)`
+    ///   (16-byte aligned, zero alignment copy).
+    /// - Picked heap descriptors (`RootType::ResourceHeap`) stay classic CBVs
+    ///   unless raw twins (`super::shader::raw_views() != 0`) are enabled,
+    ///   keeping AMD RDNA2 100% safe against raw loads on non-buffer slots.
+    fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
+        if !super::shader::constants_raw() {
+            return Ok(None);
+        }
+        if let Source::Built { address, .. } = src {
+            if self.root_copy.is_some() {
+                return Ok(None);
+            }
+            let Some(&rp) = self.x.native.layout.get(address.param) else {
+                return Ok(None);
+            };
+            let kind = self
+                .x
+                .native
+                .used
+                .iter()
+                .find(|u| u.user_data == rp.user_data)
+                .map(|u| u.kind);
+            if rp.root == RootType::Descriptor && matches!(kind, Some(ResourceType::Cbv) | None) {
+                return Ok(Some(self.s.root_srv_handle(rp.slot)));
+            }
+            return Ok(None);
+        }
+        let allow_heap = super::shader::raw_views() != 0;
+        let x = self.x;
+        let scalar = &self.scalar;
+        let leaves = src.leaves();
+        let through_table = !leaves.is_empty()
+            && leaves.iter().all(|leaf| match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
+                    .get(load)
+                    .and_then(|a| x.native.layout.get(a.param))
+                    .is_some_and(|p| {
+                        p.root == RootType::Table
+                            || (allow_heap && p.root == RootType::ResourceHeap)
+                    }),
+                _ => false,
+            });
+        if !through_table {
+            return Ok(None);
+        }
+        Ok(Some(self.handle(site, src, false, (11, 0))?))
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -11690,7 +11752,6 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -11702,6 +11763,13 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            if let Some(h) = self.constants_raw(site, src)? {
+                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            let h = self.handle(site, src, false, (13, 0x1_0000))?;
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);

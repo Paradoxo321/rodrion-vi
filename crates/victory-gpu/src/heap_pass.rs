@@ -72,6 +72,15 @@ pub(crate) fn record_fast() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECORD_FAST").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_HEAP_SPREAD=1` (default off): spreads periodic heap-pass re-scans
+/// (`scan_every` = 16, `ORPHANS_EVERY` = 16, and the `FULL_EVERY` = 256 safety
+/// net) evenly across frames (`slot % period == pass % period`) instead of
+/// spiking every 16th/256th frame with a full 72k-slot scan or clear.
+pub(crate) fn heap_spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_some_and(|v| v == "1"))
+}
+
 /// A slot's record in title memory: the tag and two words
 /// (`descriptor::record_at`).
 pub(crate) type Record = [u32; 3];
@@ -124,14 +133,25 @@ pub(crate) struct Picked<C> {
     full: bool,
     /// Interval for scanning all kept slots for past-the-API record changes.
     scan_every: u64,
+    /// Spread periodic re-scans across frames (`VICTORY_HEAP_SPREAD=1`).
+    spread: bool,
 }
 
 impl<C: Clone> Picked<C> {
     pub(crate) fn new(full: bool) -> Self {
-        Self::with_scan_every(full, if cfg!(test) { 1 } else { scan_every() })
+        Self::with_options(
+            full,
+            if cfg!(test) { 1 } else { scan_every() },
+            if cfg!(test) { false } else { heap_spread() },
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_scan_every(full: bool, scan_every: u64) -> Self {
+        Self::with_options(full, scan_every, false)
+    }
+
+    pub(crate) fn with_options(full: bool, scan_every: u64, spread: bool) -> Self {
         Picked {
             passes: 0,
             slots: FastMap::default(),
@@ -141,6 +161,7 @@ impl<C: Clone> Picked<C> {
             forgotten: None,
             full,
             scan_every: scan_every.max(1),
+            spread,
         }
     }
 
@@ -197,7 +218,7 @@ impl<C: Clone> Picked<C> {
             self.clear();
             return (all(), 0);
         };
-        if pass.is_multiple_of(FULL_EVERY) {
+        if !self.spread && pass.is_multiple_of(FULL_EVERY) {
             self.clear();
             return (all(), 0);
         }
@@ -233,17 +254,39 @@ impl<C: Clone> Picked<C> {
                 );
             }
         }
-        if pass.is_multiple_of(self.scan_every) {
+        if self.spread {
+            let full_bucket = pass % FULL_EVERY;
+            let scan_bucket = pass % self.scan_every;
+            let orphan_bucket = pass % ORPHANS_EVERY;
             for (&slot, kept) in &self.slots {
-                if record(slot) != Some(kept.record) {
+                let s = u64::from(slot);
+                if s % FULL_EVERY == full_bucket
+                    || (s % self.scan_every == scan_bucket && record(slot) != Some(kept.record))
+                {
                     due.insert(slot);
                 }
             }
-        }
-        let orphans_too = pass.is_multiple_of(ORPHANS_EVERY);
-        for (&slot, &seen) in &self.orphans {
-            if orphans_too || (pass.is_multiple_of(self.scan_every) && record(slot) != Some(seen)) {
-                due.insert(slot);
+            for (&slot, &seen) in &self.orphans {
+                let s = u64::from(slot);
+                if s % ORPHANS_EVERY == orphan_bucket
+                    || (s % self.scan_every == scan_bucket && record(slot) != Some(seen))
+                {
+                    due.insert(slot);
+                }
+            }
+        } else {
+            if pass.is_multiple_of(self.scan_every) {
+                for (&slot, kept) in &self.slots {
+                    if record(slot) != Some(kept.record) {
+                        due.insert(slot);
+                    }
+                }
+            }
+            let orphans_too = pass.is_multiple_of(ORPHANS_EVERY);
+            for (&slot, &seen) in &self.orphans {
+                if orphans_too || (pass.is_multiple_of(self.scan_every) && record(slot) != Some(seen)) {
+                    due.insert(slot);
+                }
             }
         }
         let mut due: Vec<u32> = due.into_iter().collect();
@@ -586,6 +629,39 @@ mod tests {
         assert_eq!(p.view(0), Some((&0, 0, 128, false)));
         let span0 = p.spans().into_iter().find(|s| s.0 == 0).unwrap();
         assert_eq!((span0.1, span0.2), (0, 128));
+    }
+
+    #[test]
+    fn heap_spread_defaults_off_and_distributes_scans_and_full_refresh_across_frames() {
+        assert!(!heap_spread());
+        let mut heap = heap(32);
+        let mut p = Picked::with_options(false, 16, true);
+        // Pass 0 discovers all slots.
+        pass(&mut p, &heap, vec![], vec![]);
+        // Mark slot 5 as an orphan (no host copy).
+        let r5 = heap.record(5).unwrap();
+        p.orphan(5, r5, entry(r5));
+        // Mutate slot 17 past the API (not in `changed`): should be caught on pass 17 % 16 == 1.
+        heap.records.insert(17, [1, 999, 2]);
+        let mut saw_17 = None;
+        let mut saw_orphan_5 = None;
+        let mut max_due = 0usize;
+        for n in 1..=FULL_EVERY {
+            let due = pass(&mut p, &heap, vec![], vec![]);
+            max_due = max_due.max(due.len());
+            if due.contains(&17) && saw_17.is_none() {
+                saw_17 = Some(n);
+            }
+            if due.contains(&5) && saw_orphan_5.is_none() {
+                saw_orphan_5 = Some(n);
+            }
+        }
+        assert_eq!(saw_17, Some(1), "past-the-API change at slot 17 caught on pass 1 (17 % 16)");
+        assert_eq!(saw_orphan_5, Some(5), "orphan at slot 5 rechecked on pass 5 (5 % 16)");
+        assert!(
+            max_due <= 4,
+            "spread mode must avoid full-heap spikes (max_due={max_due})"
+        );
     }
 }
 

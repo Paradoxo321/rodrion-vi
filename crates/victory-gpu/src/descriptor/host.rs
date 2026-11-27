@@ -1985,6 +1985,17 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Makes slot `index` a null raw buffer SRV (safe for raw loads on AMD when
+    /// a `VICTORY_PORT_CBV=1` constant buffer cannot be bound).
+    pub(crate) fn make_null_buffer(&self, index: u32) {
+        if self.sampler {
+            self.null_sampler(index);
+        } else {
+            null_buffer_view(self.cpu(index));
+        }
+        self.keep(index, None);
+    }
+
     /// Immediately drops any kept `ID3D12Resource` matching one of `raw_ptrs`
     /// across all shards (called before synchronously unmapping an in-place
     /// `OpenExistingHeapFromAddress1` allocation). Resets `made`/`made_now` on
@@ -2155,6 +2166,56 @@ impl HostHeap {
     pub(crate) fn constant_at_res(&self, index: u32, resource: &ID3D12Resource, gpu: u64, size: u32) {
         self.keep(index, Some(resource.clone()));
         self.create_cbv(index, gpu, size);
+    }
+
+    /// Renderer port #5 (`VICTORY_PORT_CBV=1`): makes dynamic slot `index` a
+    /// raw buffer SRV (`DXGI_FORMAT_R32_TYPELESS`, `D3D12_BUFFER_SRV_FLAG_RAW`)
+    /// pointing directly at `size` bytes starting at `gpu` inside `resource`
+    /// (16-byte aligned, no 256-byte copy needed). Returns `false` if the
+    /// offset is out of bounds or not 16-byte aligned.
+    pub(crate) fn constant_raw_at(
+        &self,
+        index: u32,
+        resource: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+    ) -> bool {
+        let Some(host) = host() else {
+            return false;
+        };
+        // SAFETY: live D3D12 buffer resource.
+        let (base, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
+        let Some(offset) = gpu
+            .checked_sub(base)
+            .filter(|&o| o < width && crate::port_cbv::raw_ok(o))
+        else {
+            return false;
+        };
+        let wanted = u64::from(size.max(4)).next_multiple_of(4);
+        let bytes = wanted.min(width - offset) & !3;
+        if bytes == 0 {
+            return false;
+        }
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: offset / 4,
+                    NumElements: (bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: valid descriptor slot and live buffer resource.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(resource, Some(&desc), self.cpu(index));
+        }
+        self.keep(index, Some(resource.clone()));
+        true
     }
 
     fn create_cbv(&self, index: u32, gpu: u64, size: u32) {

@@ -20,6 +20,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 pub(crate) mod aside;
 mod awake;
+pub(crate) mod rec;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -860,7 +861,7 @@ mod tests {
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     /// Monotonic epoch bumped whenever this list changes state that draw
     /// descriptor preparation depends on (`VICTORY_TABLE_MEMO`).
     epoch: std::sync::atomic::AtomicU64,
@@ -1550,7 +1551,7 @@ impl Drop for Counted {
 /// A chunk of upload memory for lists' scratch data: the buffer, its
 /// mapping and its host GPU address.
 struct Chunk {
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
 }
@@ -1716,7 +1717,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
-        _buffer: buffer,
+        buffer,
         data: data as usize,
         gpu,
     })
@@ -4181,7 +4182,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
-                list,
+                list: rec::Rec::new(list),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6538,7 +6539,7 @@ impl HostList {
         }
         if !back.is_empty() {
             // SAFETY: an open list and buffers the list holds.
-            unsafe { self.list.ResourceBarrier(&back) };
+            unsafe { self.list.barriers(&back) };
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -6617,6 +6618,7 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        self.list.clear_held();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -6702,7 +6704,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.barriers(&[barrier]) };
         }
     }
 
@@ -6959,7 +6961,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a buffer the list holds.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.barriers(&[barrier]) };
         }
     }
 
@@ -7306,6 +7308,18 @@ impl HostList {
         Some(gpu)
     }
 
+    /// Same as [`fill_scratch`], also returning the backing upload buffer so
+    /// `VICTORY_PORT_CBV=1` can create a raw buffer SRV on fallback CBVs.
+    pub(crate) fn fill_scratch_res(
+        &self,
+        src: *const u8,
+        len: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
+        let (buffer, gpu, to) = self.scratch_res(len)?;
+        self.defer_fill(to, src, len as usize);
+        Some((buffer, gpu))
+    }
+
     /// Copies an unaligned Xbox constant buffer `(address, size)` from its
     /// `shadow` into a 256-byte aligned VRAM DEFAULT buffer inside this list's
     /// prelude (`VICTORY_GPU_CBV=1`). Eliminates CPU `Step::Fill` stalls on
@@ -7429,6 +7443,11 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
+        self.scratch_res(len).map(|(_, gpu, to)| (gpu, to))
+    }
+
+    /// Same as [`scratch`], also returning a clone of the backing upload buffer.
+    pub(crate) fn scratch_res(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
@@ -7437,8 +7456,9 @@ impl HostList {
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let ret_buf = buffer.clone();
             self.deferred().hold_upload(buffer, len);
-            return Some((gpu, data));
+            return Some((ret_buf, gpu, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -7455,10 +7475,11 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+        let chunk = &s.chunks[s.current].0;
+        let (buf, data, gpu) = (chunk.buffer.clone(), chunk.data, chunk.gpu);
         let at = s.used;
         s.used += len;
-        Some((gpu + at, (data + at as usize) as *mut u8))
+        Some((buf, gpu + at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -8876,6 +8897,8 @@ fn log_meter_snapshot(s: MeterSnapshot) {
     crate::port_descriptors::line(frames);
     crate::texture::backoff_line(frames);
     crate::wcskip::line(frames);
+    crate::port_cbv::log(frames);
+    rec::line(frames);
     if sync_heaps_smart() {
         let [skip, ran] =
             [0, 1].map(|i| SYNC_HEAPS_SMART_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
