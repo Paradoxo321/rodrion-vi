@@ -15,7 +15,10 @@ namespace VictoryLauncher
     {
         public string Name;
         public string Meta;
+        public string Badge;
+        public string ScriptPath;
         public string ExePath;
+        public bool IsLegacyGLeaf;
         public bool Available;
     }
 
@@ -708,16 +711,18 @@ namespace VictoryLauncher
         private static readonly string DownloadsDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         private static readonly string RepoDir = Path.Combine(DownloadsDir, "victory-klbf-lab39");
+        private static readonly string BigCheeseDir = Path.Combine(DownloadsDir, "victory-bigcheese-amd");
         private static readonly string GLeafDir = Path.Combine(DownloadsDir, "victory-gleaf6");
         private static readonly string BackupsDir = Path.Combine(DownloadsDir, "victory-backups");
         private static readonly string DataDir = Path.Combine(DownloadsDir, "victory-data");
         private static readonly string ConfigPath = Path.Combine(DataDir, "launcher-config.ini");
         private static readonly string DiscordIdPath = Path.Combine(DataDir, "discord_app_id.txt");
         private static readonly string Motor1Ps1 = Path.Combine(RepoDir, "run-klbf-lab39.ps1");
-        private static readonly string Motor2Ps1 = Path.Combine(RepoDir, "run-gleaf-ka1qux.ps1");
+        private static readonly string Motor2BigCheesePs1 = Path.Combine(BigCheeseDir, "run-bigcheese-rx6600.ps1");
+        private static readonly string Motor2GLeafPs1 = Path.Combine(RepoDir, "run-gleaf-ka1qux.ps1");
         private static readonly string GameDir = Path.Combine(DownloadsDir, "GTA6.Xbox.v1.0.2.1-CYBERLEEK");
         private static readonly string Motor1PrecompileBat = Path.Combine(GameDir, "PreCompilar-Shaders-KLBF-Lab39-AMD.bat");
-        private static readonly string Motor2PrecompileBat = Path.Combine(GameDir, "PreCompilar-Shaders-GLeaf-Ka1qux-AMD.bat");
+        private static readonly string Motor2PrecompileBat = Path.Combine(GameDir, "PreCompilar-Shaders-BigCheese-AMD.bat");
 
         private readonly List<BuildEntry> _m1Builds = new List<BuildEntry>();
         private readonly List<BuildEntry> _m2Builds = new List<BuildEntry>();
@@ -725,24 +730,34 @@ namespace VictoryLauncher
         private readonly List<PresetEntry> _m2Presets = new List<PresetEntry>();
         private readonly List<KeyBindingItem> _keymap = new List<KeyBindingItem>();
 
-        private int _engine = 1; // 1 = Motor 1 (KLBF Tiled), 2 = Motor 2 (GLeaf-6)
+        private int _engine = 2; // 1 = Motor 1 (KLBF Lab 39), 2 = Motor 2 (BigCheese-AMD)
         private int _selectedBuildM1 = 0;
         private int _selectedBuildM2 = 0;
         private int _selectedPresetM1 = 0;
         private int _selectedPresetM2 = 0;
 
-        private int _hoverBuild = -1;
+        // Floating clickable version dropdown state
+        private bool _verDropdownOpen = false;
+        private int _verDropdownScroll = 0;
+        private int _hoverDropdownItem = -1;
+        private Rectangle _verBarRect;
+        private Rectangle _verPopupRect;
+        private Rectangle[] _verPopupItemRects = new Rectangle[0];
+        private const int MaxDropdownVisible = 7;
+
         private int _hoverPreset = -1;
         // 0=Play, 1=Controls, 2=Shaders, 3=Logs, 4=DiscordCfg,
-        // 5=LangPt, 6=LangEn, 7=Engine1, 8=Engine2,
-        // 10=Unified, 11=Boost, 12=Lite, 13=Hud, 14=Discord, 15=Close
+        // 5=LangPt, 6=LangEn, 7=Engine1, 8=Engine2, 9=VerBar,
+        // 10=Unified/AmbientAir, 11=Boost/SeriesX, 12=Lite, 13=Hud, 14=Discord, 15=Close
         private int _hoverCtrl = -1;
 
         private bool _enableHud = true;
         private bool _closeOnLaunch = true;
         private bool _unifiedMemory = true;
         private bool _liteGraphics = false;
-        private bool _cpuGpuBoost = false;
+        private bool _cpuGpuBoost = true;
+        private bool _ambientAir = false;
+        private bool _seriesX = false;
         private bool _discordRpc = false;
         private bool _discordHideTitle = false;
         private string _discordAppId = "";
@@ -757,8 +772,8 @@ namespace VictoryLauncher
 
         private Rectangle _langPtRect, _langEnRect;
         private Rectangle _eng1Rect, _eng2Rect;
-        private Rectangle[] _buildRects = new Rectangle[0];
         private Rectangle[] _presetRects = new Rectangle[0];
+        private Rectangle _optCardRect;
         private Rectangle _chkUnified, _chkBoost, _chkLite, _chkHud, _chkDiscord, _btnDiscordCfg, _chkClose;
         private Rectangle _btnControls, _btnShaders, _btnLogs, _btnPlay;
 
@@ -786,7 +801,7 @@ namespace VictoryLauncher
 
         public LauncherForm()
         {
-            Text = "GTA VI — VIctory";
+            Text = "GTA VI — VIctory Studio Launcher";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -797,21 +812,29 @@ namespace VictoryLauncher
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
 
             using (var g = CreateGraphics()) { _scale = g.DpiX / 96f; }
-            _cacheM1Ok = File.Exists(Path.Combine(DataDir, "cache-klbf-lab39", "precompiled.ok"));
-            _cacheM2Ok = File.Exists(Path.Combine(DataDir, "cache-gleaf-ka1qux", "precompiled.ok"));
+            _cacheM1Ok = File.Exists(Path.Combine(DataDir, "cache-klbf-lab39", "precompiled-v23-cbv.ok"))
+                || File.Exists(Path.Combine(DataDir, "cache-klbf-lab39", "precompiled.ok"));
+            _cacheM2Ok = File.Exists(Path.Combine(DataDir, "cache-bigcheese-amd", "shaders-done.txt"));
 
             InitDefaultKeymap();
             DiscoverBuilds();
             InitPresets();
             LoadConfig();
 
-            ClientSize = new Size(S(576), S(602));
+            // Clamp selections safely
+            if (_selectedBuildM1 < 0 || _selectedBuildM1 >= _m1Builds.Count) _selectedBuildM1 = 0;
+            if (_selectedBuildM2 < 0 || _selectedBuildM2 >= _m2Builds.Count) _selectedBuildM2 = 0;
+            if (_selectedPresetM1 < 0 || _selectedPresetM1 >= _m1Presets.Count) _selectedPresetM1 = 0;
+            if (_selectedPresetM2 < 0 || _selectedPresetM2 >= _m2Presets.Count) _selectedPresetM2 = 0;
+
+            ClientSize = new Size(S(604), S(652));
             ComputeLayout();
 
             MouseMove += OnMouseMoveCanvas;
-            MouseLeave += (s, e) => { _hoverBuild = -1; _hoverPreset = -1; _hoverCtrl = -1; Cursor = Cursors.Default; Invalidate(); };
+            MouseLeave += (s, e) => { _hoverDropdownItem = -1; _hoverPreset = -1; _hoverCtrl = -1; Cursor = Cursors.Default; Invalidate(); };
             MouseDown += OnMouseDownCanvas;
             MouseDoubleClick += OnMouseDoubleClickCanvas;
+            MouseWheel += OnMouseWheelCanvas;
             KeyDown += OnKeyDownCanvas;
             Shown += (s, e) => { UiTheme.ApplyDarkFrame(Handle); TrimMemory(); };
         }
@@ -821,13 +844,24 @@ namespace VictoryLauncher
             _m1Builds.Clear();
             string liveM1 = Path.Combine(RepoDir, "target", "release", "victory.exe");
             if (File.Exists(liveM1))
-                _m1Builds.Add(new BuildEntry { Name = "Atual", Meta = "live", ExePath = liveM1, Available = true });
+            {
+                string dt = File.GetLastWriteTime(liveM1).ToString("dd/MM HH:mm");
+                _m1Builds.Add(new BuildEntry
+                {
+                    Name = "Atual (v2.3.0)",
+                    Meta = "KLBF Lab 39 • PORT_CBV + WC Skip • " + dt,
+                    Badge = "LIVE",
+                    ScriptPath = Motor1Ps1,
+                    ExePath = liveM1,
+                    IsLegacyGLeaf = false,
+                    Available = true
+                });
+            }
 
             if (Directory.Exists(BackupsDir))
             {
                 string[] dirs = Directory.GetDirectories(BackupsDir, "motor1-v*");
-                Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
-                Array.Reverse(dirs);
+                Array.Sort(dirs, CompareVersionDirsDesc);
                 foreach (string dir in dirs)
                 {
                     string exe = Path.Combine(dir, "victory.exe");
@@ -836,27 +870,45 @@ namespace VictoryLauncher
                     string ver = folder.StartsWith("motor1-", StringComparison.OrdinalIgnoreCase)
                         ? folder.Substring("motor1-".Length)
                         : folder;
+                    string dt = File.GetLastWriteTime(exe).ToString("dd/MM HH:mm");
                     string meta = ReadCommitMeta(Path.Combine(dir, "VERSION.txt"));
-                    _m1Builds.Add(new BuildEntry { Name = ver, Meta = meta, ExePath = exe, Available = true });
+                    if (string.IsNullOrEmpty(meta)) meta = "Backup • " + dt;
+                    else meta = meta + " • " + dt;
+                    _m1Builds.Add(new BuildEntry
+                    {
+                        Name = "Motor 1 " + ver,
+                        Meta = meta,
+                        Badge = "BACKUP",
+                        ScriptPath = Motor1Ps1,
+                        ExePath = exe,
+                        IsLegacyGLeaf = false,
+                        Available = true
+                    });
                 }
             }
             if (_m1Builds.Count == 0)
-                _m1Builds.Add(new BuildEntry { Name = "N/A", Meta = "missing", ExePath = "", Available = false });
+                _m1Builds.Add(new BuildEntry { Name = "N/A", Meta = "missing", Badge = "", ScriptPath = Motor1Ps1, ExePath = "", Available = false });
 
             _m2Builds.Clear();
-            string liveM2 = Path.Combine(GLeafDir, "target", "release", "victory.exe");
-            _m2Builds.Add(new BuildEntry
+            string liveBigCheese = Path.Combine(BigCheeseDir, "target", "release", "victory.exe");
+            if (File.Exists(liveBigCheese))
             {
-                Name = "GLeaf-6",
-                Meta = File.Exists(liveM2) ? "Ka1qux" : "missing",
-                ExePath = liveM2,
-                Available = File.Exists(liveM2) && File.Exists(Motor2Ps1)
-            });
+                string dt = File.GetLastWriteTime(liveBigCheese).ToString("dd/MM HH:mm");
+                _m2Builds.Add(new BuildEntry
+                {
+                    Name = "BigCheese-AMD v2.0",
+                    Meta = "RX 6600 8GB + 16GB RAM • FSR3 + FG3 • " + dt,
+                    Badge = "NOVO",
+                    ScriptPath = Motor2BigCheesePs1,
+                    ExePath = liveBigCheese,
+                    IsLegacyGLeaf = false,
+                    Available = File.Exists(Motor2BigCheesePs1)
+                });
+            }
             if (Directory.Exists(BackupsDir))
             {
-                string[] dirs2 = Directory.GetDirectories(BackupsDir, "motor2-v*");
-                Array.Sort(dirs2, StringComparer.OrdinalIgnoreCase);
-                Array.Reverse(dirs2);
+                string[] dirs2 = Directory.GetDirectories(BackupsDir, "motor2-*");
+                Array.Sort(dirs2, CompareVersionDirsDesc);
                 foreach (string dir in dirs2)
                 {
                     string exe = Path.Combine(dir, "victory.exe");
@@ -865,9 +917,48 @@ namespace VictoryLauncher
                     string ver = folder.StartsWith("motor2-", StringComparison.OrdinalIgnoreCase)
                         ? folder.Substring("motor2-".Length)
                         : folder;
-                    _m2Builds.Add(new BuildEntry { Name = ver, Meta = ReadCommitMeta(Path.Combine(dir, "VERSION.txt")), ExePath = exe, Available = true });
+                    string dt = File.GetLastWriteTime(exe).ToString("dd/MM HH:mm");
+                    _m2Builds.Add(new BuildEntry
+                    {
+                        Name = ver,
+                        Meta = "Backup Motor 2 • " + dt,
+                        Badge = "BACKUP",
+                        ScriptPath = Motor2BigCheesePs1,
+                        ExePath = exe,
+                        IsLegacyGLeaf = false,
+                        Available = File.Exists(Motor2BigCheesePs1)
+                    });
                 }
             }
+            string liveGLeaf = Path.Combine(GLeafDir, "target", "release", "victory.exe");
+            if (File.Exists(liveGLeaf) && File.Exists(Motor2GLeafPs1))
+            {
+                _m2Builds.Add(new BuildEntry
+                {
+                    Name = "GLeaf-6 (Ka1qux)",
+                    Meta = "Motor 2 anterior • Shaders Ka1qux",
+                    Badge = "LEGADO",
+                    ScriptPath = Motor2GLeafPs1,
+                    ExePath = liveGLeaf,
+                    IsLegacyGLeaf = true,
+                    Available = true
+                });
+            }
+            if (_m2Builds.Count == 0)
+                _m2Builds.Add(new BuildEntry { Name = "N/A", Meta = "missing", Badge = "", ScriptPath = Motor2BigCheesePs1, ExePath = "", Available = false });
+        }
+
+        private static int CompareVersionDirsDesc(string a, string b)
+        {
+            try
+            {
+                DateTime ta = Directory.GetLastWriteTimeUtc(a);
+                DateTime tb = Directory.GetLastWriteTimeUtc(b);
+                int c = tb.CompareTo(ta);
+                if (c != 0) return c;
+            }
+            catch { }
+            return StringComparer.OrdinalIgnoreCase.Compare(b, a);
         }
 
         private static string ReadCommitMeta(string versionFile)
@@ -876,8 +967,12 @@ namespace VictoryLauncher
             try
             {
                 foreach (string ln in File.ReadAllLines(versionFile))
+                {
                     if (ln.StartsWith("commit=", StringComparison.OrdinalIgnoreCase))
                         return ln.Substring(7).Trim();
+                    if (ln.StartsWith("Base:", StringComparison.OrdinalIgnoreCase))
+                        return ln.Length > 48 ? ln.Substring(0, 48).Trim() : ln.Trim();
+                }
             }
             catch { }
             return "";
@@ -886,16 +981,18 @@ namespace VictoryLauncher
         private void InitPresets()
         {
             _m1Presets.Clear();
-            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 + FrameGen", TitleEn = "FSR 2.4 + FrameGen", SubPt = "720p • Maior fluidez na RX 6600", SubEn = "720p • Highest smoothness on RX 6600", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "-FrameGen -Res720p" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 + FrameGen", TitleEn = "FSR 2.4 + FrameGen", SubPt = "720p • Maior fluidez no Motor 1", SubEn = "720p • Highest smoothness on Engine 1", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "-FrameGen -Res720p" });
             _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4", TitleEn = "FSR 2.4", SubPt = "720p • Sem geração de quadros", SubEn = "720p • No frame generation", TagPt = "720p", TagEn = "720p", TagColor = UiTheme.Cyan, Args = "-Res720p" });
             _m1Presets.Add(new PresetEntry { TitlePt = "Simple Ultraleve", TitleEn = "Simple Ultralight", SubPt = "720p • Menor consumo de RAM e VRAM", SubEn = "720p • Lowest RAM & VRAM usage", TagPt = "LEVE", TagEn = "LIGHT", TagColor = UiTheme.Blue, Args = "-SimpleUpscale -Res720p" });
             _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 Full HD", TitleEn = "FSR 2.4 Full HD", SubPt = "1080p • Resolução nativa", SubEn = "1080p • Native resolution", TagPt = "1080p", TagEn = "1080p", TagColor = UiTheme.Slate, Args = "" });
             _m1Presets.Add(new PresetEntry { TitlePt = "Modo Seguro", TitleEn = "Safe Mode", SubPt = "720p • Flags conservadoras", SubEn = "720p • Conservative flags", TagPt = "SAFE", TagEn = "SAFE", TagColor = UiTheme.Amber, Args = "-Safe -Res720p" });
 
             _m2Presets.Clear();
-            _m2Presets.Add(new PresetEntry { TitlePt = "FSR + FrameGen (GLeaf-6)", TitleEn = "FSR + FrameGen (GLeaf-6)", SubPt = "720p • Geração de quadros AMD + Shaders Ka1qux", SubEn = "720p • AMD FrameGen + Ka1qux Shaders", TagPt = "M2 + FG", TagEn = "E2 + FG", TagColor = UiTheme.Pink, Args = "-FrameGen -Res720p" });
-            _m2Presets.Add(new PresetEntry { TitlePt = "FSR 720p (GLeaf-6)", TitleEn = "FSR 720p (GLeaf-6)", SubPt = "720p • Sem FrameGen (estável)", SubEn = "720p • No FrameGen (stable)", TagPt = "M2 720p", TagEn = "E2 720p", TagColor = UiTheme.Blue, Args = "-Res720p" });
-            _m2Presets.Add(new PresetEntry { TitlePt = "FSR 1080p (GLeaf-6)", TitleEn = "FSR 1080p (GLeaf-6)", SubPt = "1080p • Resolução nativa", SubEn = "1080p • Native resolution", TagPt = "M2 1080p", TagEn = "E2 1080p", TagColor = UiTheme.Slate, Args = "" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 Quality + FrameGen 3", TitleEn = "1080p FSR3 Quality + FrameGen 3", SubPt = "Visual nítido • Iluminação & texturas BigCheese • 8GB VRAM", SubEn = "Sharp 1080p • BigCheese lighting & textures • 8GB VRAM", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "720p FSR3 + FrameGen 3", TitleEn = "720p FSR3 + FrameGen 3", SubPt = "Máximo FPS e maior folga na RX 6600 8 GB", SubEn = "Max FPS and extra headroom on RX 6600 8 GB", TagPt = "MAX FPS", TagEn = "MAX FPS", TagColor = UiTheme.Pink, Args = "-Res720p" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 + Ambient Air", TitleEn = "1080p FSR3 + Ambient Air", SubPt = "Atmosfera volumétrica + reflexos + FrameGen 3", SubEn = "Volumetric atmosphere + reflections + FrameGen 3", TagPt = "ULTRA VISUAL", TagEn = "ULTRA VISUAL", TagColor = UiTheme.Cyan, Args = "-AmbientAir" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 (Sem FrameGen)", TitleEn = "1080p FSR3 (No FrameGen)", SubPt = "Frames reais puros com menor latência", SubEn = "Pure real frames with lowest input lag", TagPt = "ESTÁVEL", TagEn = "STABLE", TagColor = UiTheme.Blue, Args = "-NoFrameGen" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "Modo Seguro (720p)", TitleEn = "Safe Mode (720p)", SubPt = "Desliga THIN/PORTs para diagnóstico", SubEn = "Disables THIN/PORTs for troubleshooting", TagPt = "SAFE", TagEn = "SAFE", TagColor = UiTheme.Amber, Args = "-Safe -Res720p" });
         }
 
         private void InitDefaultKeymap()
@@ -987,11 +1084,18 @@ namespace VictoryLauncher
                         for (int i = 0; i < _m1Builds.Count; i++)
                             if (string.Equals(_m1Builds[i].Name, v, StringComparison.OrdinalIgnoreCase)) { _selectedBuildM1 = i; break; }
                     }
+                    else if (k == "build_version_m2")
+                    {
+                        for (int i = 0; i < _m2Builds.Count; i++)
+                            if (string.Equals(_m2Builds[i].Name, v, StringComparison.OrdinalIgnoreCase)) { _selectedBuildM2 = i; break; }
+                    }
                     else if (k == "hud") _enableHud = (v == "1");
                     else if (k == "close_on_launch") _closeOnLaunch = (v == "1");
                     else if (k == "unified_memory") _unifiedMemory = (v != "0");
                     else if (k == "lite_graphics") _liteGraphics = (v == "1");
                     else if (k == "cpu_gpu_boost") _cpuGpuBoost = (v == "1");
+                    else if (k == "ambient_air") _ambientAir = (v == "1");
+                    else if (k == "series_x") _seriesX = (v == "1");
                     else if (k == "discord_rpc") _discordRpc = (v == "1");
                     else if (k == "discord_hide_title") _discordHideTitle = (v == "1");
                     else if (k == "mouse_camera") _mouseCamera = (v == "1");
@@ -1014,7 +1118,8 @@ namespace VictoryLauncher
             try
             {
                 Directory.CreateDirectory(DataDir);
-                string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual";
+                string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual (v2.3.0)";
+                string buildNameM2 = (_selectedBuildM2 >= 0 && _selectedBuildM2 < _m2Builds.Count) ? _m2Builds[_selectedBuildM2].Name : "BigCheese-AMD v2.0";
                 File.WriteAllLines(ConfigPath, new[]
                 {
                     "lang=" + (L10n.IsEn ? "en" : "pt"),
@@ -1022,11 +1127,14 @@ namespace VictoryLauncher
                     "preset=" + _selectedPresetM1,
                     "preset_m2=" + _selectedPresetM2,
                     "build_version=" + buildName,
+                    "build_version_m2=" + buildNameM2,
                     "hud=" + (_enableHud ? "1" : "0"),
                     "close_on_launch=" + (_closeOnLaunch ? "1" : "0"),
                     "unified_memory=" + (_unifiedMemory ? "1" : "0"),
                     "lite_graphics=" + (_liteGraphics ? "1" : "0"),
                     "cpu_gpu_boost=" + (_cpuGpuBoost ? "1" : "0"),
+                    "ambient_air=" + (_ambientAir ? "1" : "0"),
+                    "series_x=" + (_seriesX ? "1" : "0"),
                     "discord_rpc=" + (_discordRpc ? "1" : "0"),
                     "discord_hide_title=" + (_discordHideTitle ? "1" : "0"),
                     "mouse_camera=" + (_mouseCamera ? "1" : "0"),
@@ -1049,57 +1157,85 @@ namespace VictoryLauncher
             int w = ClientSize.Width - pad * 2;
 
             // Language flag switcher in top-right header
-            int flagBtnW = S(52);
-            int flagBtnH = S(22);
+            int flagBtnW = S(54);
+            int flagBtnH = S(24);
             _langEnRect = new Rectangle(ClientSize.Width - pad - flagBtnW, S(16), flagBtnW, flagBtnH);
             _langPtRect = new Rectangle(_langEnRect.X - S(6) - flagBtnW, S(16), flagBtnW, flagBtnH);
 
-            // Engine 1 / Engine 2 segmented switcher
-            int engY = S(72);
-            int engGap = S(8);
+            // Engine 1 / Engine 2 elevated cards
+            int engY = S(84);
+            int engGap = S(10);
             int engW = (w - engGap) / 2;
-            _eng1Rect = new Rectangle(pad, engY, engW, S(36));
-            _eng2Rect = new Rectangle(pad + engW + engGap, engY, engW, S(36));
+            _eng1Rect = new Rectangle(pad, engY, engW, S(46));
+            _eng2Rect = new Rectangle(pad + engW + engGap, engY, engW, S(46));
 
-            // Version selector row for active engine
-            var builds = ActiveBuilds;
-            int visibleBuilds = Math.Min(builds.Count, 5);
-            _buildRects = new Rectangle[visibleBuilds];
-            int bGap = S(6);
-            int bW = (w - bGap * (visibleBuilds - 1)) / Math.Max(1, visibleBuilds);
-            int bY = engY + S(54);
-            for (int i = 0; i < visibleBuilds; i++)
-                _buildRects[i] = new Rectangle(pad + i * (bW + bGap), bY, bW, S(32));
+            // Clickable Version Selector Bar (opens floating dropdown)
+            int verY = engY + S(64);
+            _verBarRect = new Rectangle(pad, verY, w, S(40));
+            ComputeDropdownLayout();
 
-            // Presets area (fixed height for 5 slots so footer stays rock-steady)
+            // Presets area (5 sleek cards)
             var presets = ActivePresets;
             _presetRects = new Rectangle[presets.Count];
-            int pY = bY + S(52);
+            int pY = verY + S(60);
             for (int i = 0; i < presets.Count; i++)
             {
                 _presetRects[i] = new Rectangle(pad, pY + i * S(46), w, S(41));
             }
 
-            // 2-column compact options grid (aligned below 5 preset slots)
-            int optY = pY + 5 * S(46) + S(8);
-            int colW = (w - S(12)) / 2;
-            int col2X = pad + colW + S(12);
-            _chkUnified = new Rectangle(pad, optY, colW, S(24));
-            _chkBoost = new Rectangle(col2X, optY, colW, S(24));
+            // Options card (rounded container with modern pill toggle switches)
+            int optCardY = pY + 5 * S(46) + S(8);
+            int optCardH = S(96);
+            _optCardRect = new Rectangle(pad, optCardY, w, optCardH);
 
-            _chkLite = new Rectangle(pad, optY + S(27), colW, S(24));
-            _chkHud = new Rectangle(col2X, optY + S(27), colW, S(24));
+            int innerPad = S(12);
+            int innerW = w - innerPad * 2;
+            int colW = (innerW - S(16)) / 2;
+            int col1X = pad + innerPad;
+            int col2X = col1X + colW + S(16);
+            int row1Y = optCardY + S(10);
+            int row2Y = optCardY + S(37);
+            int row3Y = optCardY + S(64);
 
-            _chkDiscord = new Rectangle(pad, optY + S(54), colW - S(62), S(24));
-            _btnDiscordCfg = new Rectangle(pad + colW - S(58), optY + S(55), S(56), S(22));
-            _chkClose = new Rectangle(col2X, optY + S(54), colW, S(24));
+            _chkUnified = new Rectangle(col1X, row1Y, colW, S(24));
+            _chkBoost = new Rectangle(col2X, row1Y, colW, S(24));
+            _chkLite = new Rectangle(col1X, row2Y, colW, S(24));
+            _chkHud = new Rectangle(col2X, row2Y, colW, S(24));
+            _chkDiscord = new Rectangle(col1X, row3Y, colW - S(62), S(24));
+            _btnDiscordCfg = new Rectangle(col1X + colW - S(58), row3Y + S(1), S(56), S(22));
+            _chkClose = new Rectangle(col2X, row3Y, colW, S(24));
 
             // Bottom action bar
-            int btnY = optY + S(88);
-            _btnControls = new Rectangle(pad, btnY, S(100), S(38));
-            _btnShaders = new Rectangle(pad + S(106), btnY, S(82), S(38));
-            _btnLogs = new Rectangle(pad + S(194), btnY, S(68), S(38));
-            _btnPlay = new Rectangle(ClientSize.Width - pad - S(254), btnY, S(254), S(38));
+            int btnY = optCardY + optCardH + S(14);
+            _btnControls = new Rectangle(pad, btnY, S(102), S(40));
+            _btnShaders = new Rectangle(pad + S(108), btnY, S(82), S(40));
+            _btnLogs = new Rectangle(pad + S(196), btnY, S(68), S(40));
+            _btnPlay = new Rectangle(ClientSize.Width - pad - S(278), btnY, S(278), S(40));
+        }
+
+        private void ComputeDropdownLayout()
+        {
+            var builds = ActiveBuilds;
+            int total = builds.Count;
+            int visible = Math.Min(total, MaxDropdownVisible);
+            int maxScroll = Math.Max(0, total - visible);
+            if (_verDropdownScroll > maxScroll) _verDropdownScroll = maxScroll;
+            if (_verDropdownScroll < 0) _verDropdownScroll = 0;
+
+            int rowH = S(38);
+            int padV = S(6);
+            int popH = visible * rowH + padV * 2;
+            _verPopupRect = new Rectangle(_verBarRect.X, _verBarRect.Bottom + S(4), _verBarRect.Width, popH);
+            _verPopupItemRects = new Rectangle[visible];
+            int scrollW = (total > visible) ? S(10) : 0;
+            for (int i = 0; i < visible; i++)
+            {
+                _verPopupItemRects[i] = new Rectangle(
+                    _verPopupRect.X + S(6),
+                    _verPopupRect.Y + padV + i * rowH,
+                    _verPopupRect.Width - S(12) - scrollW,
+                    rowH - S(2));
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1110,157 +1246,328 @@ namespace VictoryLauncher
 
             Color engAccent = (_engine == 1) ? UiTheme.Cyan : UiTheme.Pink;
 
-            // Top 2px gradient accent
-            using (var grad = new LinearGradientBrush(new Rectangle(0, 0, ClientSize.Width, S(2)), UiTheme.Pink, UiTheme.Cyan, 0f))
-                g.FillRectangle(grad, 0, 0, ClientSize.Width, S(2));
+            // Vice-City midnight glass header backdrop
+            Rectangle hdrRect = new Rectangle(0, 0, ClientSize.Width, S(68));
+            using (var hdrGrad = new LinearGradientBrush(hdrRect, Color.FromArgb(24, 18, 38), UiTheme.Bg, 90f))
+                g.FillRectangle(hdrGrad, hdrRect);
+
+            // Top 3px neon Vice gradient strip
+            using (var grad = new LinearGradientBrush(new Rectangle(0, 0, ClientSize.Width, S(3)), UiTheme.Pink, UiTheme.Cyan, 0f))
+                g.FillRectangle(grad, 0, 0, ClientSize.Width, S(3));
+
+            // Subtle header bottom divider
+            using (var divPen = new Pen(Color.FromArgb(28, 35, 50), 1f))
+                g.DrawLine(divPen, 0, S(67), ClientSize.Width, S(67));
 
             int pad = S(22);
-            using (var fTitle = new Font("Segoe UI Semibold", 15f, FontStyle.Bold))
-            using (var fSub = new Font("Segoe UI", 8.1f))
+            using (var fTitle = new Font("Segoe UI Semibold", 15.5f, FontStyle.Bold))
+            using (var fSub = new Font("Segoe UI", 8.0f))
             using (var fSec = new Font("Segoe UI Semibold", 7.1f, FontStyle.Bold))
             using (var fItem = new Font("Segoe UI Semibold", 9.0f, FontStyle.Bold))
             using (var fItemSub = new Font("Segoe UI", 7.8f))
             using (var fPill = new Font("Segoe UI Semibold", 7.2f, FontStyle.Bold))
-            using (var fMicro = new Font("Segoe UI", 6.8f))
+            using (var fMicro = new Font("Segoe UI", 6.9f))
             using (var bTxt = new SolidBrush(UiTheme.Text))
             using (var bMut = new SolidBrush(UiTheme.Muted))
             using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
-                // Header title + engine badge
-                g.DrawString("GTA VI", fTitle, bTxt, pad, S(13));
+                // Header brand
+                g.DrawString("GTA VI", fTitle, bTxt, pad, S(12));
                 float wGta = g.MeasureString("GTA VI", fTitle).Width;
                 using (var bAcc = new SolidBrush(engAccent))
-                    g.DrawString("VICTORY", fTitle, bAcc, pad + wGta - S(2), S(13));
+                    g.DrawString("VICTORY", fTitle, bAcc, pad + wGta - S(3), S(12));
 
-                string activeEngTag = _engine == 1 ? L10n.T("MOTOR 1", "ENGINE 1") : L10n.T("MOTOR 2", "ENGINE 2");
+                // Status badge pills in header subline
                 bool cacheOk = _engine == 1 ? _cacheM1Ok : _cacheM2Ok;
-                string cacheStr = cacheOk ? L10n.T("Cache OK", "Cache OK") : L10n.T("Cache Frio", "Cold Cache");
-                g.DrawString(activeEngTag + "  •  RX 6600 8 GB  •  " + cacheStr, fSub, bMut, pad, S(41));
+                int px = pad;
+                px = DrawHeaderBadge(g, px, S(42), "RX 6600 8GB", UiTheme.Cyan, fMicro, sfC) + S(6);
+                px = DrawHeaderBadge(g, px, S(42), "16GB RAM", UiTheme.Blue, fMicro, sfC) + S(6);
+                DrawHeaderBadge(
+                    g, px, S(42),
+                    cacheOk ? L10n.T("Shaders OK ✓", "Shaders OK ✓") : L10n.T("Cache Frio", "Cold Cache"),
+                    cacheOk ? UiTheme.Green : UiTheme.Amber, fMicro, sfC);
 
                 // Language switcher pills with vector flags
                 DrawLangButton(g, _langPtRect, true, !L10n.IsEn, _hoverCtrl == 5, fPill, sfC);
                 DrawLangButton(g, _langEnRect, false, L10n.IsEn, _hoverCtrl == 6, fPill, sfC);
 
-                // Section 0: Engine Selector (Motor 1 vs Motor 2)
-                g.DrawString(L10n.T("SELECIONAR MOTOR", "SELECT ENGINE"), fSec, bMut, pad, S(58));
+                // Section 0: Engine Selector
+                g.DrawString(L10n.T("SELECIONAR MOTOR", "SELECT ENGINE"), fSec, bMut, pad, S(70));
                 DrawEngineCard(
                     g, _eng1Rect,
-                    L10n.T("MOTOR 1", "ENGINE 1"),
-                    "KLBF Lab 39 • Tiled Pool",
-                    UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fPill, fMicro);
+                    L10n.T("MOTOR 1 · KLBF", "ENGINE 1 · KLBF"),
+                    "Tiled Pool • v2.3 PORT_CBV",
+                    "", UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng2Rect,
-                    L10n.T("MOTOR 2", "ENGINE 2"),
-                    "GLeaf-6 • Shaders Ka1qux",
-                    UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fPill, fMicro);
+                    L10n.T("MOTOR 2 · BIGCHEESE", "ENGINE 2 · BIGCHEESE"),
+                    "AMD FSR3 + FG3 • 16GB RAM",
+                    L10n.T("NOVO", "NEW"), UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fItem, fMicro, fMicro, sfC);
 
-                // Section 1: Version selector for active engine
-                string verHeader = _engine == 1
-                    ? L10n.T("VERSÃO DO MOTOR 1", "ENGINE 1 VERSION")
-                    : L10n.T("VERSÃO DO MOTOR 2", "ENGINE 2 VERSION");
-                g.DrawString(verHeader, fSec, bMut, pad, S(113));
-
+                // Section 1: Clickable Version Dropdown Bar
                 var builds = ActiveBuilds;
-                for (int i = 0; i < _buildRects.Length; i++)
-                {
-                    BuildEntry b = builds[i];
-                    Rectangle r = _buildRects[i];
-                    bool sel = (i == SelectedBuild);
-                    bool hov = (i == _hoverBuild);
-                    Color bg = sel ? UiTheme.SurfaceActive : (hov ? UiTheme.SurfaceHover : UiTheme.Surface);
-                    Color bd = sel ? engAccent : (hov ? UiTheme.BorderHover : UiTheme.Border);
-
-                    using (var path = UiTheme.RoundedRect(r, S(7)))
-                    using (var bBg = new SolidBrush(bg))
-                    using (var pen = new Pen(bd, sel ? 1.4f : 1f))
-                    {
-                        g.FillPath(bBg, path);
-                        g.DrawPath(pen, path);
-                    }
-                    string bLabel = (b.Name == "Atual" && L10n.IsEn) ? "Latest" : b.Name;
-                    using (var bName = new SolidBrush(sel ? engAccent : (b.Available ? UiTheme.Text : UiTheme.Dim)))
-                    {
-                        Rectangle nr = string.IsNullOrEmpty(b.Meta) ? r : new Rectangle(r.X, r.Y + S(2), r.Width, S(16));
-                        g.DrawString(bLabel, fPill, bName, nr, sfC);
-                    }
-                    if (!string.IsNullOrEmpty(b.Meta))
-                    {
-                        Rectangle mr = new Rectangle(r.X, r.Y + S(17), r.Width, S(12));
-                        g.DrawString(b.Meta, fMicro, bMut, mr, sfC);
-                    }
-                }
+                string verHeader = _engine == 1
+                    ? L10n.T("VERSÃO DO MOTOR 1 (CLIQUE PARA ESCOLHER)", "ENGINE 1 VERSION (CLICK TO CHOOSE)")
+                    : L10n.T("VERSÃO DO MOTOR 2 (CLIQUE PARA ESCOLHER)", "ENGINE 2 VERSION (CLICK TO CHOOSE)");
+                g.DrawString(verHeader, fSec, bMut, pad, S(135));
+                DrawVersionSelectorBar(g, builds, engAccent, fItem, fItemSub, fPill, fMicro, sfC);
 
                 // Section 2: Presets
-                g.DrawString(L10n.T("PERFIL GRÁFICO", "GRAPHICS PRESET"), fSec, bMut, pad, S(164));
+                g.DrawString(L10n.T("PERFIL GRÁFICO", "GRAPHICS PRESET"), fSec, bMut, pad, S(194));
                 var presets = ActivePresets;
                 for (int i = 0; i < _presetRects.Length; i++)
                 {
                     PresetEntry pItem = presets[i];
                     Rectangle r = _presetRects[i];
                     bool sel = (i == SelectedPreset);
-                    bool hov = (i == _hoverPreset);
+                    bool hov = (!_verDropdownOpen && i == _hoverPreset);
 
                     Color bg = sel ? UiTheme.SurfaceActive : (hov ? UiTheme.SurfaceHover : UiTheme.Surface);
                     Color bd = sel ? engAccent : (hov ? UiTheme.BorderHover : UiTheme.Border);
-                    using (var path = UiTheme.RoundedRect(r, S(8)))
+                    using (var path = UiTheme.RoundedRect(r, S(9)))
                     using (var bBg = new SolidBrush(bg))
-                    using (var pen = new Pen(bd, sel ? 1.4f : 1f))
+                    using (var pen = new Pen(bd, sel ? 1.5f : 1f))
                     {
                         g.FillPath(bBg, path);
                         g.DrawPath(pen, path);
                     }
                     if (sel)
                     {
-                        Rectangle bar = new Rectangle(r.X + 1, r.Y + S(8), S(3), r.Height - S(16));
+                        Rectangle bar = new Rectangle(r.X + S(2), r.Y + S(7), S(3), r.Height - S(14));
                         using (var grad = new LinearGradientBrush(bar, UiTheme.Pink, UiTheme.Cyan, 90f))
                             g.FillRectangle(grad, bar);
                     }
 
-                    g.DrawString(L10n.IsEn ? pItem.TitleEn : pItem.TitlePt, fItem, bTxt, r.X + S(13), r.Y + S(4));
-                    g.DrawString(L10n.IsEn ? pItem.SubEn : pItem.SubPt, fItemSub, bMut, r.X + S(13), r.Y + S(22));
+                    g.DrawString(L10n.IsEn ? pItem.TitleEn : pItem.TitlePt, fItem, bTxt, r.X + S(14), r.Y + S(4));
+                    g.DrawString(L10n.IsEn ? pItem.SubEn : pItem.SubPt, fItemSub, bMut, r.X + S(14), r.Y + S(22));
 
                     string tag = L10n.IsEn ? pItem.TagEn : pItem.TagPt;
                     int tw = (int)g.MeasureString(tag, fPill).Width + S(14);
                     Rectangle tr = new Rectangle(r.Right - tw - S(10), r.Y + S(10), tw, S(20));
-                    using (var tp = UiTheme.RoundedRect(tr, S(9)))
-                    using (var tb = new SolidBrush(Color.FromArgb(26, pItem.TagColor)))
+                    using (var tp = UiTheme.RoundedRect(tr, S(10)))
+                    using (var tb = new SolidBrush(Color.FromArgb(30, pItem.TagColor)))
+                    using (var tpen = new Pen(Color.FromArgb(95, pItem.TagColor), 1f))
                     using (var tt = new SolidBrush(pItem.TagColor))
                     {
                         g.FillPath(tb, tp);
+                        g.DrawPath(tpen, tp);
                         g.DrawString(tag, fPill, tt, tr, sfC);
                     }
                 }
 
-                // Section 3: Compact 2-column toggles
-                bool isM1 = (_engine == 1);
-                DrawCheck(g, _chkUnified, _unifiedMemory, L10n.T("Memória Unificada (Tiled)", "Unified Memory (Tiled)"), UiTheme.Cyan, _hoverCtrl == 10, isM1);
-                DrawCheck(g, _chkBoost, _cpuGpuBoost, L10n.T("Boost CPU↔GPU (v2.3)", "CPU↔GPU Boost (v2.3)"), UiTheme.Green, _hoverCtrl == 11, isM1);
-                DrawCheck(g, _chkLite, _liteGraphics, isM1 ? L10n.T("Modo Gráfico Leve", "Lite Graphics Mode") : L10n.T("Baixa Memória (512px)", "Low Memory (512px)"), UiTheme.Amber, _hoverCtrl == 12, true);
-                DrawCheck(g, _chkHud, _enableHud, L10n.T("HUD de FPS", "FPS Overlay HUD"), UiTheme.Cyan, _hoverCtrl == 13, true);
+                // Section 3: Rounded Options Card with modern sliding pill switches
+                using (var cardPath = UiTheme.RoundedRect(_optCardRect, S(10)))
+                using (var cb = new SolidBrush(Color.FromArgb(16, 19, 26)))
+                using (var cp = new Pen(UiTheme.Border, 1f))
+                {
+                    g.FillPath(cb, cardPath);
+                    g.DrawPath(cp, cardPath);
+                }
 
-                string rpcLbl = _discordRpc && string.IsNullOrEmpty(_discordAppId)
-                    ? L10n.T("Discord RPC (sem ID)", "Discord RPC (no ID)")
-                    : "Discord Rich Presence";
-                DrawCheck(g, _chkDiscord, _discordRpc, rpcLbl, UiTheme.Blurple, _hoverCtrl == 14, isM1);
-                DrawMiniPill(g, _btnDiscordCfg, string.IsNullOrEmpty(_discordAppId) ? "Set ID" : "ID ✓", UiTheme.Blurple, _hoverCtrl == 4, isM1, sfC);
-                DrawCheck(g, _chkClose, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, _hoverCtrl == 15, true);
+                bool isM1 = (_engine == 1);
+                if (isM1)
+                {
+                    DrawToggle(g, _chkUnified, _unifiedMemory, L10n.T("Memória Unificada (Tiled)", "Unified Memory (Tiled)"), UiTheme.Cyan, !_verDropdownOpen && _hoverCtrl == 10, true);
+                    DrawToggle(g, _chkBoost, _cpuGpuBoost, L10n.T("Boost CPU↔GPU (v2.3)", "CPU↔GPU Boost (v2.3)"), UiTheme.Green, !_verDropdownOpen && _hoverCtrl == 11, true);
+                    DrawToggle(g, _chkLite, _liteGraphics, L10n.T("Modo Gráfico Leve", "Lite Graphics Mode"), UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 12, true);
+                    DrawToggle(g, _chkHud, _enableHud, L10n.T("HUD de FPS", "FPS Overlay HUD"), UiTheme.Cyan, !_verDropdownOpen && _hoverCtrl == 13, true);
+                    string rpcLbl = _discordRpc && string.IsNullOrEmpty(_discordAppId)
+                        ? L10n.T("Discord RPC (sem ID)", "Discord RPC (no ID)")
+                        : "Discord Rich Presence";
+                    DrawToggle(g, _chkDiscord, _discordRpc, rpcLbl, UiTheme.Blurple, !_verDropdownOpen && _hoverCtrl == 14, true);
+                    DrawMiniPill(g, _btnDiscordCfg, string.IsNullOrEmpty(_discordAppId) ? "Set ID" : "ID ✓", UiTheme.Blurple, !_verDropdownOpen && _hoverCtrl == 4, true, sfC);
+                    DrawToggle(g, _chkClose, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 15, true);
+                }
+                else
+                {
+                    DrawToggle(g, _chkUnified, _ambientAir, L10n.T("Ambient Air (Névoa 3D)", "Ambient Air (Fog/Haze)"), UiTheme.Cyan, !_verDropdownOpen && _hoverCtrl == 10, true);
+                    DrawToggle(g, _chkBoost, _seriesX, L10n.T("Perfil Series X (mais RAM)", "Series X Profile (more RAM)"), UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 11, true);
+                    DrawToggle(g, _chkLite, _enableHud, L10n.T("Painel F3 (FPS / VRAM)", "F3 Overlay (FPS / VRAM)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 12, true);
+                    DrawToggle(g, _chkHud, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 13, true);
+                    using (var fHint = new Font("Segoe UI", 7.6f))
+                        g.DrawString(
+                            L10n.T("Dica: no BigCheese use F3 (FPS/VRAM) • F6 (Mouse Câmera) • F5 (Pé/Carro)", "Tip: in BigCheese press F3 (FPS/VRAM) • F6 (Mouse Cam) • F5 (Foot/Drive)"),
+                            fHint, bMut, _chkDiscord.X, _chkDiscord.Y + S(4));
+                }
 
                 // Section 4: Bottom Action Bar
-                DrawActionBtn(g, _btnControls, _mouseCamera ? L10n.T("Controles •", "Controls •") : L10n.T("Controles", "Controls"), false, _hoverCtrl == 1, sfC);
-                DrawActionBtn(g, _btnShaders, "Shaders", false, _hoverCtrl == 2, sfC);
-                DrawActionBtn(g, _btnLogs, "Logs", false, _hoverCtrl == 3, sfC);
+                DrawActionBtn(g, _btnControls, _mouseCamera ? L10n.T("Controles •", "Controls •") : L10n.T("Controles", "Controls"), false, !_verDropdownOpen && _hoverCtrl == 1, sfC);
+                DrawActionBtn(g, _btnShaders, "Shaders", false, !_verDropdownOpen && _hoverCtrl == 2, sfC);
+                DrawActionBtn(g, _btnLogs, "Logs", false, !_verDropdownOpen && _hoverCtrl == 3, sfC);
 
                 string verTag = (SelectedBuild >= 0 && SelectedBuild < builds.Count) ? builds[SelectedBuild].Name : "";
-                if (verTag == "Atual" && L10n.IsEn) verTag = "Latest";
-                string shortEng = _engine == 1 ? L10n.T("M1", "E1") : L10n.T("M2", "E2");
-                string playText = L10n.T("▶  JOGAR · ", "▶  PLAY · ") + shortEng + " (" + verTag + ")";
-                DrawActionBtn(g, _btnPlay, playText, true, _hoverCtrl == 0, sfC);
+                if (verTag.Length > 18) verTag = verTag.Substring(0, 17) + "…";
+                string playText = L10n.T("▶  JOGAR  ·  ", "▶  PLAY  ·  ") + verTag;
+                DrawActionBtn(g, _btnPlay, playText, true, !_verDropdownOpen && _hoverCtrl == 0, sfC);
 
                 if (!string.IsNullOrEmpty(_status))
                 {
                     using (var bSt = new SolidBrush(UiTheme.Amber))
                         g.DrawString(_status, fSub, bSt, pad, ClientSize.Height - S(20));
                 }
+
+                // Floating Version Dropdown Overlay (drawn LAST on top of everything)
+                if (_verDropdownOpen)
+                {
+                    DrawVersionDropdownPopup(g, builds, engAccent, fItem, fMicro, fPill, sfC);
+                }
+            }
+        }
+
+        private int DrawHeaderBadge(Graphics g, int x, int y, string text, Color col, Font f, StringFormat sf)
+        {
+            int w = (int)g.MeasureString(text, f).Width + S(12);
+            int h = S(17);
+            Rectangle r = new Rectangle(x, y, w, h);
+            using (var p = UiTheme.RoundedRect(r, S(8)))
+            using (var bf = new SolidBrush(Color.FromArgb(26, col)))
+            using (var pen = new Pen(Color.FromArgb(85, col), 1f))
+            using (var bt = new SolidBrush(col))
+            {
+                g.FillPath(bf, p);
+                g.DrawPath(pen, p);
+                g.DrawString(text, f, bt, r, sf);
+            }
+            return x + w;
+        }
+
+        private void DrawVersionSelectorBar(Graphics g, List<BuildEntry> builds, Color accent, Font fItem, Font fSub, Font fPill, Font fMicro, StringFormat sfC)
+        {
+            BuildEntry cur = (SelectedBuild >= 0 && SelectedBuild < builds.Count) ? builds[SelectedBuild] : builds[0];
+            bool hov = (_hoverCtrl == 9);
+            Color bg = _verDropdownOpen ? UiTheme.SurfaceActive : (hov ? UiTheme.SurfaceHover : UiTheme.Surface);
+            Color bd = _verDropdownOpen ? accent : (hov ? UiTheme.BorderHover : UiTheme.Border);
+
+            using (var p = UiTheme.RoundedRect(_verBarRect, S(9)))
+            using (var bf = new SolidBrush(bg))
+            using (var pen = new Pen(bd, _verDropdownOpen ? 1.5f : 1.1f))
+            {
+                g.FillPath(bf, p);
+                g.DrawPath(pen, p);
+            }
+
+            // Status dot
+            using (var bDot = new SolidBrush(cur.Available ? accent : UiTheme.Red))
+                g.FillEllipse(bDot, _verBarRect.X + S(13), _verBarRect.Y + S(16), S(8), S(8));
+
+            // Selected version name + meta
+            int textX = _verBarRect.X + S(29);
+            using (var bt = new SolidBrush(UiTheme.Text))
+                g.DrawString(cur.Name, fItem, bt, textX, _verBarRect.Y + S(4));
+
+            if (!string.IsNullOrEmpty(cur.Badge))
+            {
+                int nameW = (int)g.MeasureString(cur.Name, fItem).Width;
+                Color bc = (cur.Badge == "NOVO" || cur.Badge == "LIVE") ? UiTheme.Green : (cur.Badge == "LEGADO" ? UiTheme.Amber : UiTheme.Cyan);
+                DrawHeaderBadge(g, textX + nameW + S(6), _verBarRect.Y + S(5), cur.Badge, bc, fMicro, sfC);
+            }
+            if (!string.IsNullOrEmpty(cur.Meta))
+            {
+                using (var bm = new SolidBrush(UiTheme.Muted))
+                    g.DrawString(cur.Meta, fSub, bm, textX, _verBarRect.Y + S(21));
+            }
+
+            // Right side: version count pill + chevron
+            string countTxt = builds.Count + " " + (builds.Count == 1 ? L10n.T("versão", "version") : L10n.T("versões", "versions"));
+            int cw = (int)g.MeasureString(countTxt, fMicro).Width + S(14);
+            Rectangle cr = new Rectangle(_verBarRect.Right - cw - S(30), _verBarRect.Y + S(11), cw, S(18));
+            using (var cp = UiTheme.RoundedRect(cr, S(9)))
+            using (var cbf = new SolidBrush(Color.FromArgb(24, accent)))
+            using (var ct = new SolidBrush(accent))
+            {
+                g.FillPath(cbf, cp);
+                g.DrawString(countTxt, fMicro, ct, cr, sfC);
+            }
+
+            Rectangle chevR = new Rectangle(_verBarRect.Right - S(26), _verBarRect.Y, S(20), _verBarRect.Height);
+            using (var bc = new SolidBrush(_verDropdownOpen ? accent : UiTheme.Muted))
+                g.DrawString(_verDropdownOpen ? "▴" : "▾", fPill, bc, chevR, sfC);
+        }
+
+        private void DrawVersionDropdownPopup(Graphics g, List<BuildEntry> builds, Color accent, Font fItem, Font fMicro, Font fPill, StringFormat sfC)
+        {
+            // Subtle shadow behind popup
+            Rectangle shadowR = new Rectangle(_verPopupRect.X + S(2), _verPopupRect.Y + S(5), _verPopupRect.Width, _verPopupRect.Height);
+            using (var sp = UiTheme.RoundedRect(shadowR, S(10)))
+            using (var sb = new SolidBrush(Color.FromArgb(140, 0, 0, 0)))
+                g.FillPath(sb, sp);
+
+            // Popup surface
+            using (var pp = UiTheme.RoundedRect(_verPopupRect, S(10)))
+            using (var pb = new SolidBrush(Color.FromArgb(20, 24, 34)))
+            using (var ppen = new Pen(accent, 1.4f))
+            {
+                g.FillPath(pb, pp);
+                g.DrawPath(ppen, pp);
+            }
+
+            for (int i = 0; i < _verPopupItemRects.Length; i++)
+            {
+                int idx = _verDropdownScroll + i;
+                if (idx >= builds.Count) break;
+                BuildEntry b = builds[idx];
+                Rectangle r = _verPopupItemRects[i];
+                bool sel = (idx == SelectedBuild);
+                bool hov = (i == _hoverDropdownItem);
+
+                if (sel || hov)
+                {
+                    Color ibg = sel ? Color.FromArgb(34, accent) : UiTheme.SurfaceHover;
+                    using (var ip = UiTheme.RoundedRect(r, S(7)))
+                    using (var ib = new SolidBrush(ibg))
+                        g.FillPath(ib, ip);
+                }
+                if (sel)
+                {
+                    Rectangle bar = new Rectangle(r.X + S(2), r.Y + S(6), S(3), r.Height - S(12));
+                    using (var bb = new SolidBrush(accent))
+                        g.FillRectangle(bb, bar);
+                }
+
+                using (var bt = new SolidBrush(sel ? accent : (b.Available ? UiTheme.Text : UiTheme.Dim)))
+                    g.DrawString(b.Name, fItem, bt, r.X + S(12), r.Y + S(3));
+
+                if (!string.IsNullOrEmpty(b.Meta))
+                {
+                    using (var bm = new SolidBrush(UiTheme.Muted))
+                        g.DrawString(b.Meta, fMicro, bm, r.X + S(12), r.Y + S(20));
+                }
+
+                if (!string.IsNullOrEmpty(b.Badge))
+                {
+                    Color bc = (b.Badge == "NOVO" || b.Badge == "LIVE") ? UiTheme.Green : (b.Badge == "LEGADO" ? UiTheme.Amber : UiTheme.Cyan);
+                    int bw = (int)g.MeasureString(b.Badge, fMicro).Width + S(12);
+                    Rectangle br = new Rectangle(r.Right - bw - (sel ? S(28) : S(8)), r.Y + S(9), bw, S(17));
+                    using (var bp = UiTheme.RoundedRect(br, S(8)))
+                    using (var bbf = new SolidBrush(Color.FromArgb(26, bc)))
+                    using (var bbt = new SolidBrush(bc))
+                    {
+                        g.FillPath(bbf, bp);
+                        g.DrawString(b.Badge, fMicro, bbt, br, sfC);
+                    }
+                }
+                if (sel)
+                {
+                    Rectangle ckR = new Rectangle(r.Right - S(24), r.Y, S(20), r.Height);
+                    using (var bck = new SolidBrush(accent))
+                        g.DrawString("✓", fPill, bck, ckR, sfC);
+                }
+            }
+
+            // Scrollbar indicator if more versions than MaxDropdownVisible
+            if (builds.Count > _verPopupItemRects.Length)
+            {
+                int trackX = _verPopupRect.Right - S(9);
+                int trackY = _verPopupRect.Y + S(8);
+                int trackH = _verPopupRect.Height - S(16);
+                using (var tb = new SolidBrush(Color.FromArgb(40, 255, 255, 255)))
+                    g.FillRectangle(tb, trackX, trackY, S(4), trackH);
+
+                int thumbH = Math.Max(S(20), (int)(trackH * ((float)_verPopupItemRects.Length / builds.Count)));
+                int maxScroll = Math.Max(1, builds.Count - _verPopupItemRects.Length);
+                int thumbY = trackY + (int)((trackH - thumbH) * ((float)_verDropdownScroll / maxScroll));
+                using (var th = new SolidBrush(accent))
+                    g.FillRectangle(th, trackX, thumbY, S(4), thumbH);
             }
         }
 
@@ -1268,14 +1575,14 @@ namespace VictoryLauncher
         {
             Color bg = active ? UiTheme.SurfaceActive : (hov ? UiTheme.SurfaceHover : UiTheme.Surface);
             Color bd = active ? UiTheme.Cyan : (hov ? UiTheme.BorderHover : UiTheme.Border);
-            using (var p = UiTheme.RoundedRect(r, S(6)))
+            using (var p = UiTheme.RoundedRect(r, S(7)))
             using (var bf = new SolidBrush(bg))
             using (var pen = new Pen(bd, active ? 1.3f : 1f))
             {
                 g.FillPath(bf, p);
                 g.DrawPath(pen, p);
             }
-            Rectangle flagR = new Rectangle(r.X + S(6), r.Y + S(5), S(18), S(12));
+            Rectangle flagR = new Rectangle(r.X + S(6), r.Y + S(6), S(18), S(12));
             if (isBrazil) UiTheme.DrawBrazilFlag(g, flagR);
             else UiTheme.DrawUsFlag(g, flagR);
 
@@ -1284,55 +1591,66 @@ namespace VictoryLauncher
                 g.DrawString(isBrazil ? "PT" : "EN", fPill, bt, txtR, sf);
         }
 
-        private void DrawEngineCard(Graphics g, Rectangle r, string name, string desc, Color accent, bool active, bool hov, Font fName, Font fDesc)
+        private void DrawEngineCard(Graphics g, Rectangle r, string name, string desc, string badge, Color accent, bool active, bool hov, Font fName, Font fDesc, Font fMicro, StringFormat sfC)
         {
-            Color bg = active ? Color.FromArgb(26, accent) : (hov ? UiTheme.SurfaceHover : UiTheme.Surface);
+            Color bg = active ? Color.FromArgb(30, accent) : (hov ? UiTheme.SurfaceHover : UiTheme.Surface);
             Color bd = active ? accent : (hov ? UiTheme.BorderHover : UiTheme.Border);
-            using (var p = UiTheme.RoundedRect(r, S(8)))
+            using (var p = UiTheme.RoundedRect(r, S(10)))
             using (var bf = new SolidBrush(bg))
-            using (var pen = new Pen(bd, active ? 1.5f : 1f))
+            using (var pen = new Pen(bd, active ? 1.6f : 1f))
             {
                 g.FillPath(bf, p);
                 g.DrawPath(pen, p);
             }
             using (var bDot = new SolidBrush(active ? accent : UiTheme.Dim))
-                g.FillEllipse(bDot, r.X + S(11), r.Y + S(14), S(7), S(7));
+                g.FillEllipse(bDot, r.X + S(12), r.Y + S(18), S(9), S(9));
             using (var bt = new SolidBrush(active ? accent : UiTheme.Text))
-                g.DrawString(name, fName, bt, r.X + S(24), r.Y + S(5));
+                g.DrawString(name, fName, bt, r.X + S(27), r.Y + S(7));
             using (var bm = new SolidBrush(active ? UiTheme.Text : UiTheme.Muted))
-                g.DrawString(desc, fDesc, bm, r.X + S(24), r.Y + S(19));
-        }
+                g.DrawString(desc, fDesc, bm, r.X + S(27), r.Y + S(25));
 
-        private void DrawCheck(Graphics g, Rectangle r, bool on, string label, Color accent, bool hov, bool enabled)
-        {
-            Rectangle box = new Rectangle(r.X, r.Y + S(4), S(14), S(14));
-            using (var bp = UiTheme.RoundedRect(box, S(4)))
-            using (var bf = new SolidBrush(!enabled ? UiTheme.SurfaceDisabled : (on ? accent : UiTheme.Surface)))
-            using (var pen = new Pen(!enabled ? UiTheme.Border : (on ? accent : (hov ? UiTheme.BorderHover : UiTheme.Border)), 1.2f))
+            if (!string.IsNullOrEmpty(badge))
             {
-                g.FillPath(bf, bp);
-                g.DrawPath(pen, bp);
-            }
-            if (on && enabled)
-            {
-                using (var p = new Pen(UiTheme.Bg, 1.9f))
+                int bw = (int)g.MeasureString(badge, fMicro).Width + S(10);
+                Rectangle br = new Rectangle(r.Right - bw - S(8), r.Y + S(7), bw, S(16));
+                using (var bp = UiTheme.RoundedRect(br, S(8)))
+                using (var bbf = new SolidBrush(Color.FromArgb(40, UiTheme.Green)))
+                using (var bbt = new SolidBrush(UiTheme.Green))
                 {
-                    g.DrawLine(p, box.X + S(3), box.Y + S(7), box.X + S(6), box.Y + S(10));
-                    g.DrawLine(p, box.X + S(6), box.Y + S(10), box.X + S(11), box.Y + S(4));
+                    g.FillPath(bbf, bp);
+                    g.DrawString(badge, fMicro, bbt, br, sfC);
                 }
             }
+        }
+
+        private void DrawToggle(Graphics g, Rectangle r, bool on, string label, Color accent, bool hov, bool enabled)
+        {
+            int trackW = S(28);
+            int trackH = S(15);
+            Rectangle track = new Rectangle(r.X, r.Y + S(4), trackW, trackH);
+            Color trackBg = !enabled ? UiTheme.SurfaceDisabled : (on ? accent : (hov ? Color.FromArgb(46, 54, 72) : Color.FromArgb(34, 40, 54)));
+            using (var tp = UiTheme.RoundedRect(track, trackH / 2))
+            using (var bf = new SolidBrush(trackBg))
+                g.FillPath(bf, tp);
+
+            int knobD = S(11);
+            int knobX = on ? (track.Right - knobD - S(2)) : (track.X + S(2));
+            int knobY = track.Y + S(2);
+            using (var bk = new SolidBrush(enabled ? Color.White : UiTheme.Dim))
+                g.FillEllipse(bk, knobX, knobY, knobD, knobD);
+
             Color tc = !enabled ? UiTheme.Dim : ((on || hov) ? UiTheme.Text : UiTheme.Muted);
             using (var f = new Font("Segoe UI", 8.3f))
             using (var b = new SolidBrush(tc))
-                g.DrawString(label, f, b, box.Right + S(7), r.Y + S(3));
+                g.DrawString(label, f, b, track.Right + S(8), r.Y + S(3));
         }
 
         private void DrawMiniPill(Graphics g, Rectangle r, string txt, Color col, bool hov, bool enabled, StringFormat sf)
         {
             Color c = enabled ? col : UiTheme.Dim;
-            using (var p = UiTheme.RoundedRect(r, S(5)))
-            using (var bf = new SolidBrush(!enabled ? UiTheme.SurfaceDisabled : (hov ? Color.FromArgb(46, c) : Color.FromArgb(24, c))))
-            using (var pen = new Pen(Color.FromArgb(!enabled ? 50 : (hov ? 180 : 100), c), 1f))
+            using (var p = UiTheme.RoundedRect(r, S(6)))
+            using (var bf = new SolidBrush(!enabled ? UiTheme.SurfaceDisabled : (hov ? Color.FromArgb(52, c) : Color.FromArgb(26, c))))
+            using (var pen = new Pen(Color.FromArgb(!enabled ? 50 : (hov ? 190 : 105), c), 1f))
             using (var f = new Font("Segoe UI Semibold", 7.2f, FontStyle.Bold))
             using (var bt = new SolidBrush(c))
             {
@@ -1344,7 +1662,14 @@ namespace VictoryLauncher
 
         private void DrawActionBtn(Graphics g, Rectangle r, string text, bool primary, bool hov, StringFormat sf)
         {
-            using (var path = UiTheme.RoundedRect(r, S(8)))
+            if (primary)
+            {
+                Rectangle glow = new Rectangle(r.X - S(1), r.Y + S(2), r.Width + S(2), r.Height + S(2));
+                using (var gp = UiTheme.RoundedRect(glow, S(10)))
+                using (var gb = new SolidBrush(Color.FromArgb(hov ? 55 : 32, UiTheme.Pink)))
+                    g.FillPath(gb, gp);
+            }
+            using (var path = UiTheme.RoundedRect(r, S(9)))
             {
                 if (primary)
                 {
@@ -1363,18 +1688,28 @@ namespace VictoryLauncher
                     }
                 }
             }
-            using (var f = new Font("Segoe UI Semibold", primary ? 9.1f : 8.3f, FontStyle.Bold))
+            using (var f = new Font("Segoe UI Semibold", primary ? 9.2f : 8.3f, FontStyle.Bold))
             using (var bt = new SolidBrush(primary ? Color.FromArgb(10, 12, 18) : UiTheme.Text))
                 g.DrawString(text, f, bt, r, sf);
         }
 
         private void OnMouseMoveCanvas(object sender, MouseEventArgs e)
         {
-            int ob = _hoverBuild, op = _hoverPreset, oc = _hoverCtrl;
-            _hoverBuild = -1; _hoverPreset = -1; _hoverCtrl = -1;
+            if (_verDropdownOpen)
+            {
+                int oh = _hoverDropdownItem;
+                _hoverDropdownItem = -1;
+                for (int i = 0; i < _verPopupItemRects.Length; i++)
+                    if (_verPopupItemRects[i].Contains(e.Location)) { _hoverDropdownItem = i; break; }
+                bool overBar = _verBarRect.Contains(e.Location);
+                Cursor = (_hoverDropdownItem >= 0 || overBar) ? Cursors.Hand : Cursors.Default;
+                if (oh != _hoverDropdownItem) Invalidate();
+                return;
+            }
 
-            for (int i = 0; i < _buildRects.Length; i++)
-                if (_buildRects[i].Contains(e.Location)) { _hoverBuild = i; break; }
+            int op = _hoverPreset, oc = _hoverCtrl;
+            _hoverPreset = -1; _hoverCtrl = -1;
+
             for (int i = 0; i < _presetRects.Length; i++)
                 if (_presetRects[i].Contains(e.Location)) { _hoverPreset = i; break; }
 
@@ -1387,20 +1722,74 @@ namespace VictoryLauncher
             else if (_langEnRect.Contains(e.Location)) _hoverCtrl = 6;
             else if (_eng1Rect.Contains(e.Location)) _hoverCtrl = 7;
             else if (_eng2Rect.Contains(e.Location)) _hoverCtrl = 8;
-            else if (_chkUnified.Contains(e.Location) && _engine == 1) _hoverCtrl = 10;
-            else if (_chkBoost.Contains(e.Location) && _engine == 1) _hoverCtrl = 11;
+            else if (_verBarRect.Contains(e.Location)) _hoverCtrl = 9;
+            else if (_chkUnified.Contains(e.Location)) _hoverCtrl = 10;
+            else if (_chkBoost.Contains(e.Location)) _hoverCtrl = 11;
             else if (_chkLite.Contains(e.Location)) _hoverCtrl = 12;
             else if (_chkHud.Contains(e.Location)) _hoverCtrl = 13;
             else if (_chkDiscord.Contains(e.Location) && _engine == 1) _hoverCtrl = 14;
-            else if (_chkClose.Contains(e.Location)) _hoverCtrl = 15;
+            else if (_chkClose.Contains(e.Location) && _engine == 1) _hoverCtrl = 15;
 
-            Cursor = (_hoverBuild >= 0 || _hoverPreset >= 0 || _hoverCtrl >= 0) ? Cursors.Hand : Cursors.Default;
-            if (ob != _hoverBuild || op != _hoverPreset || oc != _hoverCtrl) Invalidate();
+            Cursor = (_hoverPreset >= 0 || _hoverCtrl >= 0) ? Cursors.Hand : Cursors.Default;
+            if (op != _hoverPreset || oc != _hoverCtrl) Invalidate();
+        }
+
+        private void OnMouseWheelCanvas(object sender, MouseEventArgs e)
+        {
+            if (!_verDropdownOpen) return;
+            var builds = ActiveBuilds;
+            int maxScroll = Math.Max(0, builds.Count - MaxDropdownVisible);
+            if (maxScroll == 0) return;
+            _verDropdownScroll -= Math.Sign(e.Delta);
+            if (_verDropdownScroll < 0) _verDropdownScroll = 0;
+            if (_verDropdownScroll > maxScroll) _verDropdownScroll = maxScroll;
+            Invalidate();
         }
 
         private void OnMouseDownCanvas(object sender, MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
+
+            if (_verDropdownOpen)
+            {
+                for (int i = 0; i < _verPopupItemRects.Length; i++)
+                {
+                    if (_verPopupItemRects[i].Contains(e.Location))
+                    {
+                        int idx = _verDropdownScroll + i;
+                        if (idx >= 0 && idx < ActiveBuilds.Count)
+                        {
+                            SelectedBuild = idx;
+                            _status = L10n.T("Versão selecionada: ", "Selected version: ") + ActiveBuilds[idx].Name;
+                            SaveConfig();
+                        }
+                        _verDropdownOpen = false;
+                        _hoverDropdownItem = -1;
+                        Invalidate();
+                        return;
+                    }
+                }
+                _verDropdownOpen = false;
+                _hoverDropdownItem = -1;
+                Invalidate();
+                if (_verBarRect.Contains(e.Location)) return;
+                // Fall through if clicked outside so user doesn't need two clicks
+            }
+
+            if (_verBarRect.Contains(e.Location))
+            {
+                _verDropdownOpen = !_verDropdownOpen;
+                _hoverDropdownItem = -1;
+                if (_verDropdownOpen)
+                {
+                    // Center scroll around currently selected build
+                    int vis = Math.Min(ActiveBuilds.Count, MaxDropdownVisible);
+                    _verDropdownScroll = Math.Max(0, Math.Min(SelectedBuild - vis / 2, Math.Max(0, ActiveBuilds.Count - vis)));
+                    ComputeDropdownLayout();
+                }
+                Invalidate();
+                return;
+            }
 
             if (_langPtRect.Contains(e.Location))
             {
@@ -1412,24 +1801,15 @@ namespace VictoryLauncher
             }
             if (_eng1Rect.Contains(e.Location))
             {
-                if (_engine != 1) { _engine = 1; _status = ""; ComputeLayout(); SaveConfig(); Invalidate(); }
+                if (_engine != 1) { _engine = 1; _verDropdownOpen = false; _status = ""; ComputeLayout(); SaveConfig(); Invalidate(); }
                 return;
             }
             if (_eng2Rect.Contains(e.Location))
             {
-                if (_engine != 2) { _engine = 2; _status = ""; ComputeLayout(); SaveConfig(); Invalidate(); }
+                if (_engine != 2) { _engine = 2; _verDropdownOpen = false; _status = ""; ComputeLayout(); SaveConfig(); Invalidate(); }
                 return;
             }
 
-            for (int i = 0; i < _buildRects.Length; i++)
-            {
-                if (_buildRects[i].Contains(e.Location))
-                {
-                    SelectedBuild = i;
-                    _status = L10n.T("Versão selecionada: ", "Selected version: ") + ActiveBuilds[i].Name;
-                    SaveConfig(); Invalidate(); return;
-                }
-            }
             for (int i = 0; i < _presetRects.Length; i++)
             {
                 if (_presetRects[i].Contains(e.Location))
@@ -1438,19 +1818,30 @@ namespace VictoryLauncher
                 }
             }
 
-            if (_chkUnified.Contains(e.Location) && _engine == 1) { _unifiedMemory = !_unifiedMemory; SaveConfig(); Invalidate(); }
-            else if (_chkBoost.Contains(e.Location) && _engine == 1) { _cpuGpuBoost = !_cpuGpuBoost; SaveConfig(); Invalidate(); }
-            else if (_chkLite.Contains(e.Location)) { _liteGraphics = !_liteGraphics; SaveConfig(); Invalidate(); }
-            else if (_chkHud.Contains(e.Location)) { _enableHud = !_enableHud; SaveConfig(); Invalidate(); }
-            else if (_chkClose.Contains(e.Location)) { _closeOnLaunch = !_closeOnLaunch; SaveConfig(); Invalidate(); }
-            else if (_chkDiscord.Contains(e.Location) && _engine == 1)
+            if (_engine == 1)
             {
-                _discordRpc = !_discordRpc;
-                if (_discordRpc && string.IsNullOrEmpty(_discordAppId)) OpenDiscordConfig();
-                else { SaveConfig(); Invalidate(); }
+                if (_chkUnified.Contains(e.Location)) { _unifiedMemory = !_unifiedMemory; SaveConfig(); Invalidate(); }
+                else if (_chkBoost.Contains(e.Location)) { _cpuGpuBoost = !_cpuGpuBoost; SaveConfig(); Invalidate(); }
+                else if (_chkLite.Contains(e.Location)) { _liteGraphics = !_liteGraphics; SaveConfig(); Invalidate(); }
+                else if (_chkHud.Contains(e.Location)) { _enableHud = !_enableHud; SaveConfig(); Invalidate(); }
+                else if (_chkClose.Contains(e.Location)) { _closeOnLaunch = !_closeOnLaunch; SaveConfig(); Invalidate(); }
+                else if (_chkDiscord.Contains(e.Location))
+                {
+                    _discordRpc = !_discordRpc;
+                    if (_discordRpc && string.IsNullOrEmpty(_discordAppId)) OpenDiscordConfig();
+                    else { SaveConfig(); Invalidate(); }
+                }
+                else if (_btnDiscordCfg.Contains(e.Location)) { OpenDiscordConfig(); }
             }
-            else if (_btnDiscordCfg.Contains(e.Location) && _engine == 1) { OpenDiscordConfig(); }
-            else if (_btnControls.Contains(e.Location)) { OpenControlsDialog(); }
+            else
+            {
+                if (_chkUnified.Contains(e.Location)) { _ambientAir = !_ambientAir; SaveConfig(); Invalidate(); }
+                else if (_chkBoost.Contains(e.Location)) { _seriesX = !_seriesX; SaveConfig(); Invalidate(); }
+                else if (_chkLite.Contains(e.Location)) { _enableHud = !_enableHud; SaveConfig(); Invalidate(); }
+                else if (_chkHud.Contains(e.Location)) { _closeOnLaunch = !_closeOnLaunch; SaveConfig(); Invalidate(); }
+            }
+
+            if (_btnControls.Contains(e.Location)) { OpenControlsDialog(); }
             else if (_btnShaders.Contains(e.Location))
             {
                 string bat = (_engine == 1) ? Motor1PrecompileBat : Motor2PrecompileBat;
@@ -1467,20 +1858,23 @@ namespace VictoryLauncher
 
         private void OnMouseDoubleClickCanvas(object sender, MouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left) return;
+            if (e.Button != MouseButtons.Left || _verDropdownOpen) return;
             for (int i = 0; i < _presetRects.Length; i++)
                 if (_presetRects[i].Contains(e.Location)) { SelectedPreset = i; SaveConfig(); LaunchSelected(); return; }
         }
 
         private void OnKeyDownCanvas(object sender, KeyEventArgs e)
         {
+            if (e.KeyCode == Keys.Escape)
+            {
+                if (_verDropdownOpen) { _verDropdownOpen = false; Invalidate(); return; }
+                Close();
+                return;
+            }
             var presets = ActivePresets;
             if (e.KeyCode == Keys.Up && SelectedPreset > 0) { SelectedPreset--; SaveConfig(); Invalidate(); }
             else if (e.KeyCode == Keys.Down && SelectedPreset < presets.Count - 1) { SelectedPreset++; SaveConfig(); Invalidate(); }
-            else if (e.KeyCode == Keys.Left && SelectedBuild > 0) { SelectedBuild--; SaveConfig(); Invalidate(); }
-            else if (e.KeyCode == Keys.Right && SelectedBuild < _buildRects.Length - 1) { SelectedBuild++; SaveConfig(); Invalidate(); }
             else if (e.KeyCode == Keys.Enter) LaunchSelected();
-            else if (e.KeyCode == Keys.Escape) Close();
         }
 
         private void OpenDiscordConfig()
@@ -1534,7 +1928,7 @@ namespace VictoryLauncher
             PresetEntry preset = presets[SelectedPreset];
             SaveConfig();
 
-            string script = (_engine == 1) ? Motor1Ps1 : Motor2Ps1;
+            string script = !string.IsNullOrEmpty(build.ScriptPath) ? build.ScriptPath : ((_engine == 1) ? Motor1Ps1 : Motor2BigCheesePs1);
             if (!File.Exists(script))
             {
                 _status = L10n.T("Script não encontrado: ", "Script not found: ") + Path.GetFileName(script);
@@ -1567,10 +1961,18 @@ namespace VictoryLauncher
                 string km = SerializeCustomKeymap();
                 if (!string.IsNullOrEmpty(km)) parts.Add("-Keymap \"" + km + "\"");
             }
-            else
+            else if (build.IsLegacyGLeaf)
             {
                 if (!_enableHud) parts.Add("-NoHud");
                 if (_liteGraphics) parts.Add("-LowMemory");
+            }
+            else
+            {
+                parts.Add("-ExePath \"" + build.ExePath + "\"");
+                if (_ambientAir && (string.IsNullOrEmpty(preset.Args) || preset.Args.IndexOf("-AmbientAir", StringComparison.OrdinalIgnoreCase) < 0))
+                    parts.Add("-AmbientAir");
+                if (_seriesX) parts.Add("-SeriesX");
+                if (!_enableHud) parts.Add("-NoPanel");
             }
 
             try
@@ -1579,7 +1981,7 @@ namespace VictoryLauncher
                 {
                     FileName = "powershell.exe",
                     Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" " + string.Join(" ", parts.ToArray()),
-                    WorkingDirectory = RepoDir,
+                    WorkingDirectory = Path.GetDirectoryName(script),
                     UseShellExecute = true
                 });
 
