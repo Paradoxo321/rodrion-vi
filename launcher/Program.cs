@@ -748,7 +748,7 @@ namespace VictoryLauncher
         private int _hoverPreset = -1;
         // 0=Play, 1=Controls, 2=Shaders, 3=Logs, 4=DiscordCfg,
         // 5=LangPt, 6=LangEn, 7=Engine1, 8=Engine2, 9=VerBar,
-        // 10=Unified/AmbientAir, 11=Boost/SeriesX, 12=Lite, 13=Hud, 14=Discord, 15=Close
+        // 10=Unified/AmbientAir, 11=Boost/SeriesX, 12=Lite, 13=Hud, 14=Discord, 15=Close, 16=FrameGen
         private int _hoverCtrl = -1;
 
         private bool _enableHud = true;
@@ -756,6 +756,7 @@ namespace VictoryLauncher
         private bool _unifiedMemory = true;
         private bool _liteGraphics = false;
         private bool _cpuGpuBoost = true;
+        private bool _frameGen = false;
         private bool _ambientAir = false;
         private bool _seriesX = false;
         private bool _discordRpc = false;
@@ -774,7 +775,7 @@ namespace VictoryLauncher
         private Rectangle _eng1Rect, _eng2Rect;
         private Rectangle[] _presetRects = new Rectangle[0];
         private Rectangle _optCardRect;
-        private Rectangle _chkUnified, _chkBoost, _chkLite, _chkHud, _chkDiscord, _btnDiscordCfg, _chkClose;
+        private Rectangle _chkUnified, _chkBoost, _chkLite, _chkHud, _chkDiscord, _btnDiscordCfg, _chkClose, _chkFrameGen;
         private Rectangle _btnControls, _btnShaders, _btnLogs, _btnPlay;
 
         [DllImport("kernel32.dll")]
@@ -827,7 +828,7 @@ namespace VictoryLauncher
             if (_selectedPresetM1 < 0 || _selectedPresetM1 >= _m1Presets.Count) _selectedPresetM1 = 0;
             if (_selectedPresetM2 < 0 || _selectedPresetM2 >= _m2Presets.Count) _selectedPresetM2 = 0;
 
-            ClientSize = new Size(S(604), S(652));
+            ClientSize = new Size(S(604), S(679));
             ComputeLayout();
 
             MouseMove += OnMouseMoveCanvas;
@@ -981,17 +982,17 @@ namespace VictoryLauncher
         private void InitPresets()
         {
             _m1Presets.Clear();
-            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 + FrameGen (Equilibrado)", TitleEn = "FSR 2.4 + FrameGen (Balanced)", SubPt = "720p • Maior fluidez + ms estável • Iluminação direcional", SubEn = "720p • Highest smoothness + stable ms • Directional lighting", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "-FrameGen -Res720p" });
-            _m1Presets.Add(new PresetEntry { TitlePt = "Alta Qualidade Gráfica + FrameGen", TitleEn = "High Graphics Quality + FrameGen", SubPt = "1080p • Texturas Full (Mips 0) + Reflexos + Atmosfera + FG", SubEn = "1080p • Full textures (Mips 0) + Reflections + Air + FG", TagPt = "QUALIDADE+", TagEn = "HIGH GFX", TagColor = UiTheme.Pink, Args = "-HighGraphics -FrameGen" });
-            _m1Presets.Add(new PresetEntry { TitlePt = "Alta Qualidade Gráfica (Sem FG)", TitleEn = "High Graphics Quality (No FG)", SubPt = "1080p • Máxima nitidez, iluminação direcional e menor latência", SubEn = "1080p • Max sharpness, directional lighting & lowest latency", TagPt = "1080p HQ", TagEn = "1080p HQ", TagColor = UiTheme.Cyan, Args = "-HighGraphics" });
-            _m1Presets.Add(new PresetEntry { TitlePt = "Simple Ultraleve", TitleEn = "Simple Ultralight", SubPt = "720p • Menor consumo de RAM e VRAM", SubEn = "720p • Lowest RAM & VRAM usage", TagPt = "LEVE", TagEn = "LIGHT", TagColor = UiTheme.Blue, Args = "-SimpleUpscale -Res720p" });
-            _m1Presets.Add(new PresetEntry { TitlePt = "Modo Seguro", TitleEn = "Safe Mode", SubPt = "720p • Flags conservadoras", SubEn = "720p • Conservative flags", TagPt = "SAFE", TagEn = "SAFE", TagColor = UiTheme.Amber, Args = "-Safe -Res720p" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 Equilibrado (720p)", TitleEn = "FSR 2.4 Balanced (720p)", SubPt = "720p • Frames reais puros + ms estável • Iluminação direcional", SubEn = "720p • Pure real frames + stable ms • Directional lighting", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "-Res720p" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "Alta Qualidade Gráfica (1080p)", TitleEn = "High Graphics Quality (1080p)", SubPt = "1080p • Texturas Full (Mips 0) + Reflexos + Atmosfera (sem FG)", SubEn = "1080p • Full textures (Mips 0) + Reflections + Air (no FG)", TagPt = "QUALIDADE+", TagEn = "HIGH GFX", TagColor = UiTheme.Pink, Args = "-HighGraphics" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 Nativo (1080p)", TitleEn = "FSR 2.4 Native (1080p)", SubPt = "1080p • Padrão nítido com menor latência e menor VRAM", SubEn = "1080p • Sharp standard with lower latency & VRAM usage", TagPt = "1080p", TagEn = "1080p", TagColor = UiTheme.Cyan, Args = "" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "Simple Ultraleve (720p)", TitleEn = "Simple Ultralight (720p)", SubPt = "720p • Menor consumo de RAM e VRAM", SubEn = "720p • Lowest RAM & VRAM usage", TagPt = "LEVE", TagEn = "LIGHT", TagColor = UiTheme.Blue, Args = "-SimpleUpscale -Res720p" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "Modo Seguro (720p)", TitleEn = "Safe Mode (720p)", SubPt = "720p • Flags conservadoras", SubEn = "720p • Conservative flags", TagPt = "SAFE", TagEn = "SAFE", TagColor = UiTheme.Amber, Args = "-Safe -Res720p" });
 
             _m2Presets.Clear();
-            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 Quality + FrameGen 3", TitleEn = "1080p FSR3 Quality + FrameGen 3", SubPt = "Visual nítido • Iluminação & texturas BigCheese • 8GB VRAM", SubEn = "Sharp 1080p • BigCheese lighting & textures • 8GB VRAM", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "" });
-            _m2Presets.Add(new PresetEntry { TitlePt = "720p FSR3 + FrameGen 3", TitleEn = "720p FSR3 + FrameGen 3", SubPt = "Máximo FPS e maior folga na RX 6600 8 GB", SubEn = "Max FPS and extra headroom on RX 6600 8 GB", TagPt = "MAX FPS", TagEn = "MAX FPS", TagColor = UiTheme.Pink, Args = "-Res720p" });
-            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 + Ambient Air", TitleEn = "1080p FSR3 + Ambient Air", SubPt = "Atmosfera volumétrica + reflexos + FrameGen 3", SubEn = "Volumetric atmosphere + reflections + FrameGen 3", TagPt = "ULTRA VISUAL", TagEn = "ULTRA VISUAL", TagColor = UiTheme.Cyan, Args = "-AmbientAir" });
-            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 (Sem FrameGen)", TitleEn = "1080p FSR3 (No FrameGen)", SubPt = "Frames reais puros com menor latência", SubEn = "Pure real frames with lowest input lag", TagPt = "ESTÁVEL", TagEn = "STABLE", TagColor = UiTheme.Blue, Args = "-NoFrameGen" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 Quality", TitleEn = "1080p FSR3 Quality", SubPt = "Visual nítido • Iluminação & texturas BigCheese • 8GB VRAM", SubEn = "Sharp 1080p • BigCheese lighting & textures • 8GB VRAM", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "720p FSR3 Max FPS", TitleEn = "720p FSR3 Max FPS", SubPt = "Máximo FPS real e maior folga na RX 6600 8 GB", SubEn = "Max real FPS and extra headroom on RX 6600 8 GB", TagPt = "MAX FPS", TagEn = "MAX FPS", TagColor = UiTheme.Pink, Args = "-Res720p" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "1080p FSR3 + Ambient Air", TitleEn = "1080p FSR3 + Ambient Air", SubPt = "Atmosfera volumétrica + reflexos • Frames reais", SubEn = "Volumetric atmosphere + reflections • Real frames", TagPt = "ULTRA VISUAL", TagEn = "ULTRA VISUAL", TagColor = UiTheme.Cyan, Args = "-AmbientAir" });
+            _m2Presets.Add(new PresetEntry { TitlePt = "720p FSR3 Estável", TitleEn = "720p FSR3 Stable", SubPt = "720p • Frames reais puros com menor latência", SubEn = "720p • Pure real frames with lowest input lag", TagPt = "ESTÁVEL", TagEn = "STABLE", TagColor = UiTheme.Blue, Args = "-Res720p" });
             _m2Presets.Add(new PresetEntry { TitlePt = "Modo Seguro (720p)", TitleEn = "Safe Mode (720p)", SubPt = "Desliga THIN/PORTs para diagnóstico", SubEn = "Disables THIN/PORTs for troubleshooting", TagPt = "SAFE", TagEn = "SAFE", TagColor = UiTheme.Amber, Args = "-Safe -Res720p" });
         }
 
@@ -1094,6 +1095,7 @@ namespace VictoryLauncher
                     else if (k == "unified_memory") _unifiedMemory = (v != "0");
                     else if (k == "lite_graphics") _liteGraphics = (v == "1");
                     else if (k == "cpu_gpu_boost") _cpuGpuBoost = (v == "1");
+                    else if (k == "framegen") _frameGen = (v == "1");
                     else if (k == "ambient_air") _ambientAir = (v == "1");
                     else if (k == "series_x") _seriesX = (v == "1");
                     else if (k == "discord_rpc") _discordRpc = (v == "1");
@@ -1133,6 +1135,7 @@ namespace VictoryLauncher
                     "unified_memory=" + (_unifiedMemory ? "1" : "0"),
                     "lite_graphics=" + (_liteGraphics ? "1" : "0"),
                     "cpu_gpu_boost=" + (_cpuGpuBoost ? "1" : "0"),
+                    "framegen=" + (_frameGen ? "1" : "0"),
                     "ambient_air=" + (_ambientAir ? "1" : "0"),
                     "series_x=" + (_seriesX ? "1" : "0"),
                     "discord_rpc=" + (_discordRpc ? "1" : "0"),
@@ -1185,7 +1188,7 @@ namespace VictoryLauncher
 
             // Options card (rounded container with modern pill toggle switches)
             int optCardY = pY + 5 * S(46) + S(8);
-            int optCardH = S(96);
+            int optCardH = S(123);
             _optCardRect = new Rectangle(pad, optCardY, w, optCardH);
 
             int innerPad = S(12);
@@ -1196,6 +1199,7 @@ namespace VictoryLauncher
             int row1Y = optCardY + S(10);
             int row2Y = optCardY + S(37);
             int row3Y = optCardY + S(64);
+            int row4Y = optCardY + S(91);
 
             _chkUnified = new Rectangle(col1X, row1Y, colW, S(24));
             _chkBoost = new Rectangle(col2X, row1Y, colW, S(24));
@@ -1204,6 +1208,7 @@ namespace VictoryLauncher
             _chkDiscord = new Rectangle(col1X, row3Y, colW - S(62), S(24));
             _btnDiscordCfg = new Rectangle(col1X + colW - S(58), row3Y + S(1), S(56), S(22));
             _chkClose = new Rectangle(col2X, row3Y, colW, S(24));
+            _chkFrameGen = new Rectangle(col1X, row4Y, colW, S(24));
 
             // Bottom action bar
             int btnY = optCardY + optCardH + S(14);
@@ -1377,6 +1382,11 @@ namespace VictoryLauncher
                     DrawToggle(g, _chkDiscord, _discordRpc, rpcLbl, UiTheme.Blurple, !_verDropdownOpen && _hoverCtrl == 14, true);
                     DrawMiniPill(g, _btnDiscordCfg, string.IsNullOrEmpty(_discordAppId) ? "Set ID" : "ID ✓", UiTheme.Blurple, !_verDropdownOpen && _hoverCtrl == 4, true, sfC);
                     DrawToggle(g, _chkClose, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 15, true);
+                    DrawToggle(g, _chkFrameGen, _frameGen, L10n.T("FSR FrameGen (só 30+ FPS)", "FSR FrameGen (30+ FPS only)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 16, true);
+                    using (var fHint = new Font("Segoe UI", 7.4f))
+                        g.DrawString(
+                            L10n.T("OFF recomendado <30 FPS (menos VRAM/lag)", "OFF recommended <30 FPS (less VRAM/lag)"),
+                            fHint, bMut, _chkClose.X, _chkFrameGen.Y + S(5));
                 }
                 else
                 {
@@ -1384,6 +1394,7 @@ namespace VictoryLauncher
                     DrawToggle(g, _chkBoost, _seriesX, L10n.T("Perfil Series X (mais RAM)", "Series X Profile (more RAM)"), UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 11, true);
                     DrawToggle(g, _chkLite, _enableHud, L10n.T("Painel F3 (FPS / VRAM)", "F3 Overlay (FPS / VRAM)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 12, true);
                     DrawToggle(g, _chkHud, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 13, true);
+                    DrawToggle(g, _chkFrameGen, _frameGen, L10n.T("FSR FrameGen 3 (só 30+ FPS)", "FSR FrameGen 3 (30+ FPS only)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 16, true);
                     using (var fHint = new Font("Segoe UI", 7.6f))
                         g.DrawString(
                             L10n.T("Dica: no BigCheese use F3 (FPS/VRAM) • F6 (Mouse Câmera) • F5 (Pé/Carro)", "Tip: in BigCheese press F3 (FPS/VRAM) • F6 (Mouse Cam) • F5 (Foot/Drive)"),
@@ -1729,6 +1740,7 @@ namespace VictoryLauncher
             else if (_chkHud.Contains(e.Location)) _hoverCtrl = 13;
             else if (_chkDiscord.Contains(e.Location) && _engine == 1) _hoverCtrl = 14;
             else if (_chkClose.Contains(e.Location) && _engine == 1) _hoverCtrl = 15;
+            else if (_chkFrameGen.Contains(e.Location)) _hoverCtrl = 16;
 
             Cursor = (_hoverPreset >= 0 || _hoverCtrl >= 0) ? Cursors.Hand : Cursors.Default;
             if (op != _hoverPreset || oc != _hoverCtrl) Invalidate();
@@ -1825,6 +1837,7 @@ namespace VictoryLauncher
                 else if (_chkLite.Contains(e.Location)) { _liteGraphics = !_liteGraphics; SaveConfig(); Invalidate(); }
                 else if (_chkHud.Contains(e.Location)) { _enableHud = !_enableHud; SaveConfig(); Invalidate(); }
                 else if (_chkClose.Contains(e.Location)) { _closeOnLaunch = !_closeOnLaunch; SaveConfig(); Invalidate(); }
+                else if (_chkFrameGen.Contains(e.Location)) { _frameGen = !_frameGen; SaveConfig(); Invalidate(); }
                 else if (_chkDiscord.Contains(e.Location))
                 {
                     _discordRpc = !_discordRpc;
@@ -1839,6 +1852,7 @@ namespace VictoryLauncher
                 else if (_chkBoost.Contains(e.Location)) { _seriesX = !_seriesX; SaveConfig(); Invalidate(); }
                 else if (_chkLite.Contains(e.Location)) { _enableHud = !_enableHud; SaveConfig(); Invalidate(); }
                 else if (_chkHud.Contains(e.Location)) { _closeOnLaunch = !_closeOnLaunch; SaveConfig(); Invalidate(); }
+                else if (_chkFrameGen.Contains(e.Location)) { _frameGen = !_frameGen; SaveConfig(); Invalidate(); }
             }
 
             if (_btnControls.Contains(e.Location)) { OpenControlsDialog(); }
@@ -1941,6 +1955,8 @@ namespace VictoryLauncher
             if (_engine == 1)
             {
                 parts.Add("-ExePath \"" + build.ExePath + "\"");
+                if (_frameGen && (string.IsNullOrEmpty(preset.Args) || (preset.Args.IndexOf("-SimpleUpscale", StringComparison.OrdinalIgnoreCase) < 0 && preset.Args.IndexOf("-Safe", StringComparison.OrdinalIgnoreCase) < 0)))
+                    parts.Add("-FrameGen");
                 if (!_enableHud) parts.Add("-NoHud");
                 if (!_unifiedMemory) parts.Add("-NoUnifiedMemory");
                 if (_liteGraphics) parts.Add("-LiteGraphics");
@@ -1969,6 +1985,7 @@ namespace VictoryLauncher
             else
             {
                 parts.Add("-ExePath \"" + build.ExePath + "\"");
+                if (!_frameGen) parts.Add("-NoFrameGen");
                 if (_ambientAir && (string.IsNullOrEmpty(preset.Args) || preset.Args.IndexOf("-AmbientAir", StringComparison.OrdinalIgnoreCase) < 0))
                     parts.Add("-AmbientAir");
                 if (_seriesX) parts.Add("-SeriesX");
