@@ -1826,6 +1826,17 @@ impl HostHeap {
     /// stale ([`Spans`]): out of the queue of textures already, their host
     /// slots are the caller's to make null (it holds `made`).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool, from_heap_pass: bool) -> Vec<u32> {
+        self.note_buffer_ex(index, view, seen, from_heap_pass, false)
+    }
+
+    fn note_buffer_ex(
+        &self,
+        index: u32,
+        view: Option<&View>,
+        seen: bool,
+        from_heap_pass: bool,
+        zero_copy_mirrored: bool,
+    ) -> Vec<u32> {
         if self.sampler {
             return Vec::new();
         }
@@ -1926,7 +1937,15 @@ impl HostHeap {
         let word = (index as usize) >> 6;
         let mask = 1u64 << (index & 63);
         let was = if let Some(slot_word) = self.buffers.get(word) {
-            if stride.is_some() {
+            if zero_copy_mirrored {
+                // Rodrion-VI inline mirror hook: this descriptor is already
+                // materialized directly against a zero-copy MemoryFabric/in_place
+                // buffer, so remove it from `self.buffers` and skip `heap_buffer_pass`
+                // completely (notify `changed` only once if it previously held a
+                // non-zero-copy buffer so `Picked` forgets it).
+                let prev = slot_word.fetch_and(!mask, std::sync::atomic::Ordering::Relaxed);
+                (prev & mask) != 0
+            } else if stride.is_some() {
                 let prev = slot_word.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
                 let inserted = (prev & mask) == 0;
                 // When `heap_buffers` itself materializes a slot that is already
@@ -2472,6 +2491,14 @@ impl HostHeap {
         if !view.is_buffer() {
             return false;
         }
+        // Rodrion-VI: if the buffer lies in MemoryFabric/in_place, materialize it
+        // immediately in `mirror_inner_words` (inline mirror hook) instead of
+        // deferring it with a null descriptor to `heap_buffer_pass`.
+        if crate::fabric::on()
+            && buffer_range(&view).is_some_and(|(a, l)| l > 0 && crate::fabric::contains(a, l))
+        {
+            return false;
+        }
         let kind = null_kind(&view);
         if kind == 0
             || !null_skip()
@@ -2590,12 +2617,19 @@ impl HostHeap {
                 return None;
             };
             if made[pos] != key {
+                // Rodrion-VI (`VICTORY_MOTOR3=1`) Inline Descriptor Mirror Hook:
+                // if this buffer view points into a zero-copy MemoryFabric/in_place
+                // region (~1.5 ns lock-free check), mirror its D3D12 descriptor
+                // right now and remove it from `self.buffers`/`heap_buffer_pass`.
+                let fabric_mirrored = crate::fabric::on()
+                    && view.is_buffer()
+                    && buffer_range(&view).is_some_and(|(a, l)| l > 0 && crate::fabric::contains(a, l));
                 // Views of other textures in the memory this one describes
                 // are stale: their host slots read nothing from here on, and
                 // let go of the host copies they held. Unmaking cross-shard
                 // stale slots happens right after dropping `made[shard]` to
                 // guarantee strict single-shard lock ordering (0 deadlocks).
-                stale_to_unmake = self.note_buffer(index, Some(&view), for_draw, from_heap_pass);
+                stale_to_unmake = self.note_buffer_ex(index, Some(&view), for_draw, from_heap_pass, fabric_mirrored);
                 // A view of a texture object that has no host copy yet waits
                 // for it, as buffer views wait for a draw: the slot is made
                 // when the texture is first used (`super::make_waiting`), or
@@ -2604,7 +2638,10 @@ impl HostHeap {
                 if let Some(texture) = waiting {
                     super::wait_for(texture, handle);
                 }
-                let later = !for_draw && (view.is_buffer() || waiting.is_some());
+                if fabric_mirrored {
+                    crate::fabric::STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let later = !for_draw && ((view.is_buffer() && !fabric_mirrored) || waiting.is_some());
                 // Another view of the placed texture the slot shows already (a
                 // title that streams a texture in writes its view again with
                 // more mips each time some arrive): the slot goes on showing

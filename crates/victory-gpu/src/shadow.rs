@@ -4798,7 +4798,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if (!big || (crate::fabric::on() && size <= (16 << 20)))
+            && let Some(placed) = crate::inplace::place_for(key.0, len, false)
+        {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             Shadow::register_in_fabric(&shadow);
             entry.shadow = Some(shadow);
@@ -5230,7 +5232,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if (!unsized_ask || crate::fabric::on())
         && crate::inplace::level() >= 1
         && let Some((sub_start, sub_len)) =
-            crate::inplace::private_span_in_cell(address, end, cell, cell + WINDOW)
+            crate::inplace::private_span_in_cell(address, end, cell, cell + WINDOW).or_else(|| {
+                crate::fabric::on()
+                    .then(|| crate::inplace::section_span_in_cell(address, end, cell, cell + WINDOW))
+                    .flatten()
+            })
         && (sub_start != start || sub_len != len)
         && let Some(placed) = crate::inplace::place_for(sub_start, sub_len, true)
     {

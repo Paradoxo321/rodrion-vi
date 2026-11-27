@@ -6,10 +6,10 @@
 //! every frame.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static WC: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+static WC: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 static SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SKIPPED_FRAME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -45,7 +45,7 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32) {
     if protect & 0x400 == 0 || at == 0 || len == 0 || !skip_wc_back() {
         return;
     }
-    WC.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+    WC.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
 }
 
 /// Removes any tracked write-combining reservation starting at `at`.
@@ -53,7 +53,7 @@ pub fn title_memory_freed(at: usize) {
     if at == 0 || !skip_wc_back() {
         return;
     }
-    WC.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    WC.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
 }
 
 fn in_wc(map: &BTreeMap<usize, usize>, (from, to): (usize, usize)) -> bool {
@@ -62,12 +62,22 @@ fn in_wc(map: &BTreeMap<usize, usize>, (from, to): (usize, usize)) -> bool {
         .is_some_and(|(&base, &len)| base.checked_add(len).is_some_and(|end| to <= end))
 }
 
+/// Lock-free-reader check used by `card_before` (Rodrion-VI) to avoid recording
+/// useless GPU hash/compare compute passes and global UAV barriers on
+/// write-combining VRAM buffers that the CPU never reads back.
+pub(crate) fn is_wc_range(buffer_len: u64, declared: (usize, usize)) -> bool {
+    if !skip_wc_back() || buffer_len < min_bytes() || declared.0 >= declared.1 {
+        return false;
+    }
+    in_wc(&WC.read().unwrap_or_else(|e| e.into_inner()), declared)
+}
+
 /// True when `declared` lies inside a write-combining reservation and `buffer_len >= min_bytes()`.
 pub(crate) fn skip_back(buffer_len: u64, declared: (usize, usize), bytes: u64) -> bool {
     if !skip_wc_back() || buffer_len < min_bytes() || declared.0 >= declared.1 {
         return false;
     }
-    let wc = in_wc(&WC.lock().unwrap_or_else(|e| e.into_inner()), declared);
+    let wc = in_wc(&WC.read().unwrap_or_else(|e| e.into_inner()), declared);
     if wc {
         let n = SKIPPED[0].fetch_add(1, Ordering::Relaxed) + 1;
         let b = SKIPPED[1].fetch_add(bytes, Ordering::Relaxed) + bytes;

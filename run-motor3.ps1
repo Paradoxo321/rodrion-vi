@@ -102,7 +102,10 @@ if (-not $Safe) {
     $env:VICTORY_BIND_CACHE = "1"
     $env:VICTORY_DECLARE_ONCE = "1"
     $env:VICTORY_GPU_CBV = "1"
-    $env:VICTORY_POOL_COMMIT = "0"
+    # Rodrion-VI v2.0.0: Espelho Fisico Real via Chunks 64 MiB committed (OpenExistingHeapFromFileMapping)
+    # Mantem VICTORY_SECTION_VIEWS=0 para NAO mapear 6.1 GiB de uma vez (so abre chunks de 64 MiB ativos!).
+    $env:VICTORY_POOL_COMMIT = if ($NoUnifiedMemory) { "0" } else { "1" }
+    $env:VICTORY_POOL_COMMIT_MB = "64"
     $env:VICTORY_UMA_POOL = "0"
     if ($NoUnifiedMemory) {
         $env:VICTORY_TILED_POOL = "0"
@@ -112,7 +115,7 @@ if (-not $Safe) {
         $env:VICTORY_TILED_POOL = "1"
         $env:VICTORY_TILED_POOL_MB = "2560"
         $env:VICTORY_INPLACE = "2"
-        $env:VICTORY_INPLACE_MB = "4608"
+        $env:VICTORY_INPLACE_MB = "5120"
         $env:VICTORY_DIRECT_DMA = "1"
     }
     $env:VICTORY_REBAR = "1"
@@ -368,7 +371,7 @@ $ModeDesc = if ($SeriesX) {
 } else {
     "Series S + AMD FSR 2.4 ($ResTag)"
 }
-Write-Host "Iniciando GTA VI RODRION-VI v1.1.0 ZERO-COPY [$ModeDesc | MemoryFabric=1 | MirrorHooks=O(1) | Detile=128MB | ${WideThreads}T]" -ForegroundColor Cyan
+Write-Host "Iniciando GTA VI RODRION-VI v2.0.0 ZERO-COPY [$ModeDesc | PhysicalMirror=64MB | InlineMirror=1 | ZeroCopy<=16MB | ${WideThreads}T]" -ForegroundColor Cyan
 Write-Host "Cache: $CacheStatus | Log: $LogFile" -ForegroundColor Green
 $ErrorActionPreference = "Continue"
 try {

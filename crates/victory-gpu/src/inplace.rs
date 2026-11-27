@@ -298,6 +298,33 @@ pub(crate) fn private_span_in_cell(
     }
 }
 
+/// Rodrion-VI (`VICTORY_MOTOR3=1`): returns the maximal 64 KiB-aligned committed
+/// `Section` stretch inside `[cell_start, cell_end)` covering `[address, end)`
+/// so `OpenExistingHeapFromFileMapping` can establish a zero-copy physical mirror
+/// even when the surrounding 4 MiB cell contains multiple sections or holes.
+pub(crate) fn section_span_in_cell(
+    address: u64,
+    end: u64,
+    cell_start: u64,
+    cell_end: u64,
+) -> Option<(u64, u64)> {
+    let req_start = address & !(K64 as u64 - 1);
+    let req_end = end.max(address + 1).next_multiple_of(K64 as u64);
+    let v = views_read();
+    let (first_va, bytes, section, _) =
+        stretch_in(&v.views, req_start as usize, (req_end - req_start) as usize)?;
+    if !v.sections.iter().any(|s| s.0 == section && s.2) {
+        return None;
+    }
+    let span_start = (first_va as u64).max(cell_start);
+    let span_end = ((first_va as u64).saturating_add(bytes as u64)).min(cell_end);
+    if span_start <= req_start && span_end >= req_end && span_end > span_start {
+        Some((span_start, span_end - span_start))
+    } else {
+        None
+    }
+}
+
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened (private memory via `OpenExistingHeapFromAddress1` OR committed

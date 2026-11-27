@@ -856,8 +856,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
                 _m3Builds.Add(new BuildEntry
                 {
-                    Name = "Rodrion-VI (v1.1.0)",
-                    Meta = "Zero-Copy Fabric + Mirror Hooks O(1) + Sub-Cell InPlace • " + dt,
+                    Name = "Rodrion-VI (v2.0.0)",
+                    Meta = "Espelho Físico 64MB + Inline Mirror (0 heap_buf) + Zero Copy-Back • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor3Ps1,
                     ExePath = liveM3,
@@ -1379,7 +1379,7 @@ namespace VictoryLauncher
                 DrawEngineCard(
                     g, _eng3Rect,
                     "RODRION-VI",
-                    "v1.1 • Zero-Copy",
+                    "v2.0 • Mirror",
                     L10n.T("NOVO", "NEW"), UiTheme.Green, _engine == 3, _hoverCtrl == 17, fItem, fMicro, fMicro, sfC);
 
                 // Section 1: Clickable Version Dropdown Bar
