@@ -225,6 +225,15 @@ impl Placement {
     }
 }
 
+/// Reaps released texture ranges and frees empty 64 MiB placement heaps
+/// beyond `SPARE` (called once per second from `host::sweep`).
+pub(crate) fn reap_idle() {
+    let mut guard = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(heaps) = guard.as_mut() {
+        heaps.reap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

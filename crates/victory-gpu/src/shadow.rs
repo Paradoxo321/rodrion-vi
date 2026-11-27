@@ -2202,11 +2202,30 @@ fn extend_runs_4k(run: &mut Option<(usize, usize)>, done: &mut Vec<(usize, usize
     }
 }
 
+/// (victory-memory-stack 0024) Piece size compared at a time when `VICTORY_COMPARE_PIECES=1`.
+const COMPARE_PIECE: usize = 1 << 20;
+const SPAN_JOIN: usize = 1024;
+
+/// Whether refreshes with `VICTORY_COPY_CHANGED` compare in 1 MiB pieces
+/// (`VICTORY_COMPARE_PIECES=1`, off by default) instead of retaining a full-range
+/// thread-local scratch buffer (~270 MB across worker threads).
+fn compare_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPARE_PIECES").is_some_and(|v| v == "1"))
+}
+
+fn join_spans(runs: &mut Vec<(usize, usize)>, run: (usize, usize)) {
+    match runs.last_mut() {
+        Some(last) if run.0 <= last.0 + last.1 + SPAN_JOIN => last.1 = run.0 + run.1 - last.0,
+        _ => runs.push(run),
+    }
+}
+
 /// Finds changed `(offset, len)` spans between `now` and `was` in 256-byte steps,
 /// joining spans less than 1 KiB apart.
 fn changed_spans_256(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     const STEP: usize = 256;
-    const JOIN: usize = 1024;
+    const JOIN: usize = SPAN_JOIN;
     let n = now.len().min(was.len());
     let mut runs: Vec<(usize, usize)> = Vec::new();
     if now[..n] == was[..n] {
@@ -3989,12 +4008,30 @@ impl Shadow {
                 }
                 TITLE_SCRATCH.with(|buf| {
                     let mut title = buf.borrow_mut();
-                    title.clear();
-                    title.extend_from_slice(held);
-                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, n, false);
-                    let spans = changed_spans_256(&title, held);
+                    let piece = if compare_pieces() { COMPARE_PIECE } else { n };
+                    let mut spans: Vec<(usize, usize)> = Vec::new();
+                    let mut pos = 0;
+                    while pos < n {
+                        let len = piece.min(n - pos);
+                        let slice = &mut held[pos..pos + len];
+                        title.clear();
+                        title.extend_from_slice(slice);
+                        crate::host::copy_mapped(
+                            title.as_mut_ptr(),
+                            (from + pos) as *const u8,
+                            len,
+                            false,
+                        );
+                        for (off, m) in changed_spans_256(&title, slice) {
+                            slice[off..off + m].copy_from_slice(&title[off..off + m]);
+                            join_spans(&mut spans, (pos + off, m));
+                        }
+                        pos += len;
+                    }
+                    if compare_pieces() && title.capacity() > COMPARE_PIECE {
+                        *title = Vec::new();
+                    }
                     for &(off, len) in &spans {
-                        held[off..off + len].copy_from_slice(&title[off..off + len]);
                         self.card_changed(from - start + off, from - start + off + len);
                     }
                 });

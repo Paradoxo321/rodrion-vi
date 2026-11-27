@@ -812,6 +812,181 @@ impl Layout {
     }
 }
 
+/// One contiguous run of a [`CopyTable`]: the same on every row of the
+/// subresource. `tiled` is relative to the row's [`CopyRow::tiled`] (before
+/// the row's XOR), `linear` to its [`CopyRow::linear`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyRun {
+    pub tiled: u64,
+    pub linear: u32,
+    pub len: u32,
+}
+
+/// One row (of one depth slice) of a [`CopyTable`]: run `r` copies
+/// `tiled + (r.tiled ^ xor)` to `linear + r.linear`, `r.len` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyRow {
+    pub tiled: u64,
+    pub xor: u32,
+    pub linear: u64,
+}
+
+/// [`Layout::detile`] of one subresource as data for GPU compute detiling
+/// (`VICTORY_GPU_DETILE=1`, ported from `victory-memory-stack`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyTable {
+    pub runs: Vec<CopyRun>,
+    pub rows: Vec<CopyRow>,
+    pub tiled_bytes: u64,
+    pub linear_bytes: u64,
+}
+
+impl CopyTable {
+    pub fn entries(&self) -> usize {
+        self.runs.len() + self.rows.len()
+    }
+
+    pub fn copied_bytes(&self) -> u64 {
+        let row: u64 = self.runs.iter().map(|r| u64::from(r.len)).sum();
+        row * self.rows.len() as u64
+    }
+
+    pub fn aligned(&self, to: u64) -> bool {
+        debug_assert!(to.is_power_of_two());
+        let mask = to - 1;
+        self.runs
+            .iter()
+            .all(|r| (r.tiled | u64::from(r.linear) | u64::from(r.len)) & mask == 0)
+            && self
+                .rows
+                .iter()
+                .all(|r| (r.tiled | u64::from(r.xor) | r.linear) & mask == 0)
+    }
+
+    pub fn apply(&self, tiled: &[u8], linear: &mut [u8]) -> Result<(), Error> {
+        if (tiled.len() as u64) < self.tiled_bytes || (linear.len() as u64) < self.linear_bytes {
+            return Err(Error::TooSmall);
+        }
+        for row in &self.rows {
+            for run in &self.runs {
+                let from = row
+                    .tiled
+                    .checked_add(run.tiled ^ u64::from(row.xor))
+                    .and_then(|at| usize::try_from(at).ok())
+                    .ok_or(Error::TooSmall)?;
+                let to = row
+                    .linear
+                    .checked_add(u64::from(run.linear))
+                    .and_then(|at| usize::try_from(at).ok())
+                    .ok_or(Error::TooSmall)?;
+                let n = run.len as usize;
+                let src = tiled
+                    .get(from..from.checked_add(n).ok_or(Error::TooSmall)?)
+                    .ok_or(Error::TooSmall)?;
+                let dst = linear
+                    .get_mut(to..to.checked_add(n).ok_or(Error::TooSmall)?)
+                    .ok_or(Error::TooSmall)?;
+                dst.copy_from_slice(src);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Layout {
+    /// The contiguous runs [`Layout::detile`] copies for `(mip, slice)` into
+    /// rows `row_pitch` bytes apart and depth slices `depth_pitch` apart.
+    pub fn copy_table(
+        &self,
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<CopyTable, Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let depth = m.depth;
+        let first = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return Err(Error::Invalid);
+            }
+            0
+        } else {
+            slice
+        };
+        if first >= self.slices {
+            return Err(Error::Invalid);
+        }
+        if !self.addressable() {
+            return Err(Error::Unsupported);
+        }
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let need = (depth as usize - 1)
+            .checked_mul(depth_pitch)
+            .zip((m.height as usize - 1).checked_mul(row_pitch))
+            .and_then(|(depth_offset, row_offset)| depth_offset.checked_add(row_offset))
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if row_pitch < bytes {
+            return Err(Error::TooSmall);
+        }
+        let run = |tiled: u64, linear: usize, len: usize| CopyRun {
+            tiled,
+            linear: linear as u32,
+            len: len as u32,
+        };
+        let mut runs = Vec::new();
+        let mut rows = Vec::with_capacity(depth as usize * m.height as usize);
+        let linear_row = |z: u32, y: u32| (z as usize * depth_pitch + y as usize * row_pitch) as u64;
+        if let Some(flips) = &self.flips {
+            let mut first_linear = 0;
+            let mut first_tiled = self.column(flips, m, 0);
+            for x in 1..m.width {
+                let offset = self.column(flips, m, x);
+                let at = x as usize * n;
+                if offset != first_tiled + (at - first_linear) as u64 {
+                    runs.push(run(first_tiled, first_linear, at - first_linear));
+                    first_tiled = offset;
+                    first_linear = at;
+                }
+            }
+            runs.push(run(first_tiled, first_linear, bytes - first_linear));
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let (row, xor) = self.row(flips, m, y, first + z);
+                    rows.push(CopyRow {
+                        tiled: base + row,
+                        xor,
+                        linear: linear_row(z, y),
+                    });
+                }
+            }
+        } else {
+            runs.push(run(0, 0, bytes));
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let tiled = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                    rows.push(CopyRow {
+                        tiled,
+                        xor: 0,
+                        linear: linear_row(z, y),
+                    });
+                }
+            }
+        }
+        Ok(CopyTable {
+            runs,
+            rows,
+            tiled_bytes: self.bytes_from(mip),
+            linear_bytes: need as u64,
+        })
+    }
+}
+
 fn copy_run<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],

@@ -30,6 +30,8 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// (klbf-lab 4c79ac52) Milliseconds draws have waited for this pipeline across all frames.
+    waited_ms: AtomicU64,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     pub(crate) key: String,
@@ -68,6 +70,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            waited_ms: AtomicU64::new(0),
             used: AtomicBool::new(false),
             begun: OnceLock::new(),
         }
@@ -221,10 +224,26 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// (klbf-lab 4c79ac52) Maximum cumulative wait allowed for one pipeline across
+/// all frames (`VICTORY_PIPELINE_WAIT_CAP_MS`, default 5000 ms; 0: no cap).
+fn wait_cap_ms() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        match std::env::var("VICTORY_PIPELINE_WAIT_CAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+        {
+            Some(0) => u64::MAX,
+            Some(n) => n,
+            None => 5000,
+        }
+    })
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let budget = wait_budget();
-    if budget.is_zero() || slow(p) {
+    if budget.is_zero() || slow(p) || p.waited_ms.load(Ordering::Relaxed) >= wait_cap_ms() {
         return;
     }
     // What was waited past the budget since the start, in milliseconds; the
@@ -267,6 +286,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     let past = waited.saturating_sub(wait_budget());
     past_total.fetch_add(past.as_millis() as u64, Ordering::Relaxed);
     {

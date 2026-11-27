@@ -23,6 +23,11 @@ pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, Condvar);
 pub(crate) static WAITED: AtomicU64 = AtomicU64::new(0);
 
 impl Coming {
+    /// Returns the refreshes immediately if the background pass has finished.
+    pub(crate) fn try_take(&self) -> Option<Vec<Refresh>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// What was found.
     pub(crate) fn wait(&self) -> Vec<Refresh> {
         let began = std::time::Instant::now();
@@ -45,6 +50,31 @@ impl Coming {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_PASS_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// (Fase 2, v2.6.0) `VICTORY_HEAP_PASS_ASYNC=1` (off by default): double-buffers
+/// `heap_buffer_pass` across frames on `victory-aside` so `HostList::close()`
+/// never stalls waiting for the current frame's pass (~45-83 ms saved on the
+/// submitting thread while the GPU is idle). Bounded to 1 pass in flight.
+pub(crate) fn async_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_PASS_ASYNC").is_some_and(|v| v == "1"))
+}
+
+/// Harvests the previous frame's completed `heap_buffer_pass` refreshes (if any)
+/// and launches `work` for the current frame on `victory-aside` without blocking
+/// the current `HostList::close()`.
+pub(crate) fn swap_async(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> Vec<Refresh> {
+    static IN_FLIGHT: OnceLock<Mutex<Option<Arc<Coming>>>> = OnceLock::new();
+    let slot = IN_FLIGHT.get_or_init(|| Mutex::new(None));
+    let prev = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let ready = match prev {
+        Some(coming) => coming.try_take().unwrap_or_else(|| coming.wait()),
+        None => Vec::new(),
+    };
+    let next = begin(work);
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+    ready
 }
 
 type Job = Box<dyn FnOnce() + Send>;

@@ -2073,19 +2073,27 @@ impl State {
         let textures_began = std::time::Instant::now();
         self.heap_textures(list, heap, host);
         HEAP_PASS_PARTS[0].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);
-        // Run the heavy buffer-view pass (~77 ms) asynchronously on
-        // `victory-aside` while the title continues recording this list
-        // (`VICTORY_HEAP_PASS_ASIDE=0` runs it synchronously as before).
+        // Run the heavy buffer-view pass (~45-83 ms) asynchronously on
+        // `victory-aside`. With `VICTORY_HEAP_PASS_ASYNC=1` (Fase 2), harvest
+        // the previous frame's completed refreshes immediately and launch this
+        // frame's pass without stalling `HostList::close()`.
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            let job = move || {
                 crate::descriptor::with_heap(at, |heap| {
                     heap.host()
                         .map(|host| heap_buffer_pass(heap, host, frame))
                         .unwrap_or_default()
                 })
                 .unwrap_or_default()
-            });
+            };
+            if crate::host::aside::async_on() {
+                for (shadow, from, to) in crate::host::aside::swap_async(job) {
+                    shadow.refresh(list, from, to - from);
+                }
+            } else {
+                list.refreshes_coming(job);
+            }
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);

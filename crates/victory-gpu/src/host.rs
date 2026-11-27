@@ -234,6 +234,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::placement::reap_idle();
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -872,7 +873,8 @@ mod tests {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its command allocator and creation timestamp (`now_ms`) for `VICTORY_ALLOCATOR_TRIM=1`.
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: rec::Rec,
     /// Monotonic epoch bumped whenever this list changes state that draw
     /// descriptor preparation depends on (`VICTORY_TABLE_MEMO`).
@@ -900,12 +902,12 @@ pub(crate) struct HostList {
     plane_late: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<(Mutex<(ID3D12CommandAllocator, u64)>, ID3D12GraphicsCommandList)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    budget: OnceLock<Option<Budget>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -933,6 +935,206 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// (victory-memory-stack 0013) `VICTORY_ALLOCATOR_TRIM=1` (off by default):
+/// rotates host list and prelude `ID3D12CommandAllocator`s every
+/// `VICTORY_ALLOCATOR_TRIM_S` seconds (default 30) so peak-recording memory is
+/// returned to the OS via `retire()`.
+pub(crate) fn allocator_trim() -> Option<u64> {
+    static S: OnceLock<Option<u64>> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var_os("VICTORY_ALLOCATOR_TRIM")
+            .is_some_and(|v| v == "1")
+            .then(|| {
+                std::env::var("VICTORY_ALLOCATOR_TRIM_S")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(30u64)
+                    .clamp(5, 3600)
+            })
+    })
+}
+
+pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn allocator_refresh(
+    slot: &mut (ID3D12CommandAllocator, u64),
+    count: &std::sync::atomic::AtomicU64,
+) -> bool {
+    let Some(secs) = allocator_trim() else {
+        return false;
+    };
+    let now = now_ms();
+    if now.saturating_sub(slot.1) < secs * 1000 {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let made: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match made {
+        Ok(fresh) => {
+            let old = std::mem::replace(slot, (fresh, now));
+            retire(old.0);
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            slot.1 = now;
+            false
+        }
+    }
+}
+
+/// (victory-memory-stack 0020) `VICTORY_PRELUDE_POOL=1` (off by default):
+/// host lists share one pool of preludes tagged with their submission fence,
+/// dropping idle preludes past `PRELUDE_POOL_IDLE` (64).
+pub(crate) fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_some_and(|v| v == "1"))
+}
+
+const PRELUDE_POOL_IDLE: usize = 64;
+
+static PRELUDE_POOL: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>> =
+    Mutex::new(Vec::new());
+
+pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn take_prelude() -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList, bool) {
+    let completed = host().map_or(0, |h| h.completed());
+    {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pool.iter().position(|p| p.2 != u64::MAX && p.2 <= completed) {
+            let (allocator, list, _) = pool.swap_remove(at);
+            return (allocator, list, false);
+        }
+    }
+    let Some((allocator, list)) = host().and_then(|h| h.make_prelude()) else {
+        fail(format_args!("no host list for a state prelude (VICTORY_PRELUDE_POOL=1)"));
+    };
+    PRELUDE_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    PRELUDE_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    (allocator, list, true)
+}
+
+pub(crate) fn prelude_pool_sent(fence: u64) {
+    if !prelude_pool() {
+        return;
+    }
+    let completed = host().map_or(0, |h| h.completed());
+    let gone = {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for p in pool.iter_mut().filter(|p| p.2 == u64::MAX) {
+            p.2 = fence;
+        }
+        let idle = pool.iter().filter(|p| p.2 <= completed).count();
+        let mut extra = idle.saturating_sub(PRELUDE_POOL_IDLE);
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while extra > 0 && i < pool.len() {
+            if pool[i].2 <= completed {
+                gone.push(pool.swap_remove(i));
+                extra -= 1;
+            } else {
+                i += 1;
+            }
+        }
+        gone
+    };
+    PRELUDE_POOL_STATS[0].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+    drop(gone);
+}
+
+/// (victory-memory-stack 0023) `VICTORY_BUDGET_PACK=1` (off by default):
+/// packs 256-byte per-list indirect-work budgets into shared 64 KiB buffers.
+fn budget_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+}
+
+const BUDGET_SLOT: u64 = 256;
+const BUDGET_SLAB: u64 = 64 << 10;
+
+static BUDGET_SLABS: Mutex<(Vec<(ID3D12Resource, usize, u64)>, Vec<(usize, u64)>)> =
+    Mutex::new((Vec::new(), Vec::new()));
+
+enum Budget {
+    Own(ID3D12Resource, usize, u64),
+    Packed(BudgetSlot),
+}
+
+struct BudgetSlot {
+    slab: usize,
+    offset: u64,
+    data: usize,
+    gpu: u64,
+}
+
+struct BudgetFree(usize, u64);
+
+impl Drop for BudgetFree {
+    fn drop(&mut self) {
+        BUDGET_SLABS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .push((self.0, self.1));
+    }
+}
+
+impl Drop for BudgetSlot {
+    fn drop(&mut self) {
+        retire(BudgetFree(self.slab, self.offset));
+    }
+}
+
+impl Budget {
+    fn new() -> Option<Budget> {
+        if !budget_pack() {
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLOT)?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            return Some(Budget::Own(buffer, data as usize, gpu));
+        }
+        let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if slabs.1.is_empty() {
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLAB)?;
+            name(&buffer, || "indirect budgets".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let at = slabs.0.len();
+            slabs.0.push((buffer, data as usize, gpu));
+            slabs
+                .1
+                .extend((0..BUDGET_SLAB / BUDGET_SLOT).rev().map(|k| (at, k * BUDGET_SLOT)));
+        }
+        let (slab, offset) = slabs.1.pop()?;
+        let (_, data, gpu) = &slabs.0[slab];
+        let (data, gpu) = (data + offset as usize, gpu + offset);
+        // SAFETY: exclusive 256-byte mapped slot whose prior submissions have finished.
+        unsafe { std::ptr::write_bytes(data as *mut u8, 0, BUDGET_SLOT as usize) };
+        Some(Budget::Packed(BudgetSlot { slab, offset, data, gpu }))
+    }
+
+    fn data(&self) -> usize {
+        match self {
+            Budget::Own(_, data, _) => *data,
+            Budget::Packed(slot) => slot.data,
+        }
+    }
+
+    fn gpu(&self) -> u64 {
+        match self {
+            Budget::Own(_, _, gpu) => *gpu,
+            Budget::Packed(slot) => slot.gpu,
+        }
+    }
+}
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -2209,6 +2411,9 @@ enum Step {
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
     Texture(std::sync::Arc<crate::texture::Staging>),
+    /// (victory-memory-stack 0003) Upload detiled on the GPU (`crate::detile`):
+    /// title memory goes into the upload slice and its detile into `lists[0]`.
+    GpuTexture(std::sync::Arc<crate::texture::Staging>, std::sync::Arc<crate::detile::Upload>),
 }
 
 /// Fast non-cryptographic hasher for integer/address keys in hot per-list
@@ -3068,7 +3273,7 @@ fn blocked_by_steps(written: &[(usize, usize)], steps: &[Step], count: bool) -> 
                     return Some(WHY_READ);
                 }
             }
-            Step::Texture(staging) => {
+            Step::Texture(staging) | Step::GpuTexture(staging, _) => {
                 let (at, len) = staging.memory();
                 if touches(written, at, at + len) {
                     if count {
@@ -4193,10 +4398,13 @@ impl Host {
             )?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(
+                    self.make_prelude()
+                        .map(|(a, l)| (Mutex::new((a, now_ms())), l)),
+                );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 deferred: Mutex::default(),
@@ -5691,7 +5899,7 @@ impl Host {
                 let kind = match step {
                     &Step::Copy(dst, src, len) => CopyDescKind::Copy { dst, src, len },
                     &Step::Fill(_, src, len) => CopyDescKind::Fill { src, len },
-                    Step::Texture(staging) => {
+                    Step::Texture(staging) | Step::GpuTexture(staging, _) => {
                         let (at, len) = staging.memory();
                         CopyDescKind::Texture { at, len }
                     }
@@ -6055,6 +6263,15 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.flush();
+        // (victory-memory-stack 0003) GPU detile pre-list goes ahead of every list of this submission.
+        if crate::detile::on()
+            && let Some(pre) = crate::detile::pre_list()
+        {
+            lists.insert(0, Some(pre));
+            for first in firsts.iter_mut().skip(1) {
+                *first += 1;
+            }
+        }
         crate::watch::ask_once_end();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -6094,6 +6311,10 @@ impl Host {
                 self.queue.ExecuteCommandLists(&lists);
                 self.queue.Signal(&self.fence, *submitted)
             };
+            if crate::detile::on() {
+                crate::detile::sent(*submitted);
+            }
+            prelude_pool_sent(*submitted);
             self.card_sent();
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -6174,6 +6395,10 @@ impl Host {
             }
             let _ = (i, started);
         }
+        if crate::detile::on() {
+            crate::detile::sent(*submitted);
+        }
+        prelude_pool_sent(*submitted);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -6645,12 +6870,17 @@ impl HostList {
         }
         self.list.clear_held();
         let _ = self.list.take_ops();
-        // SAFETY: the list is not executing.
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0]);
+        if fresh {
+            self.peak_ops.store(0, Ordering::Relaxed);
+        }
+        // SAFETY: the list is not executing; a fresh allocator is new and empty.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            (if fresh { Ok(()) } else { allocator.0.Reset() })
+                .and_then(|()| self.list.Reset(&allocator.0, None))
         };
+        drop(allocator);
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -7137,17 +7367,11 @@ impl HostList {
         {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures and buffers are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+        // SAFETY: allocator's last list has run; textures and buffers are live.
+        let record = |allocator: &ID3D12CommandAllocator,
+                      list: &ID3D12GraphicsCommandList,
+                      fresh: bool| unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
@@ -7188,7 +7412,32 @@ impl HostList {
                 list.Close()
             })
         };
-        if let Err(e) = recorded {
+        if prelude_pool() {
+            let (allocator, list, made) = take_prelude();
+            if let Err(e) = record(&allocator, &list, made) {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            let out = list.cast().ok();
+            PRELUDE_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((allocator, list, u64::MAX));
+            return out;
+        }
+        let Some((allocator, list)) = self
+            .prelude
+            .get_or_init(|| {
+                host()
+                    .and_then(|h| h.make_prelude())
+                    .map(|(a, l)| (Mutex::new((a, now_ms())), l))
+            })
+            .as_ref()
+        else {
+            fail(format_args!("no host list for a state prelude"));
+        };
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[1]);
+        if let Err(e) = record(&allocator.0, list, fresh) {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         list.cast().ok()
@@ -7518,17 +7767,12 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let budget = self.budget.get_or_init(Budget::new).as_ref()?;
+        let (data, gpu) = (budget.data(), budget.gpu());
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            let at = data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -7548,8 +7792,7 @@ impl HostList {
                 }
             })));
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { buffer.GetGPUVirtualAddress() })
+        Some(gpu)
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -7644,6 +7887,15 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// (victory-memory-stack 0003) `defer_texture` for an upload detiled on the GPU.
+    pub(crate) fn defer_gpu_texture(
+        &self,
+        staging: std::sync::Arc<crate::texture::Staging>,
+        upload: std::sync::Arc<crate::detile::Upload>,
+    ) {
+        self.deferred().copies.push(Step::GpuTexture(staging, upload));
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -7746,6 +7998,11 @@ impl HostList {
                             staging.refresh();
                         }
                     }
+                    continue;
+                }
+                Step::GpuTexture(staging, upload) => {
+                    let _ = batch.texture_due_staging(staging);
+                    staging.gpu_fill(upload);
                     continue;
                 }
             };
@@ -9629,6 +9886,12 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The last fence value completed by the host queue.
+    pub(crate) fn completed(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does

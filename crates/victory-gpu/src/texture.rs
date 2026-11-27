@@ -33,11 +33,12 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
-    buffer: ID3D12Resource,
+    /// CPU staging buffer `(buffer, mapped_ptr, pooled_size)`. Created lazily
+    /// when `VICTORY_GPU_DETILE=1` falls back to CPU for an upload.
+    cpu: std::sync::OnceLock<(ID3D12Resource, usize, u64)>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
-    data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
@@ -48,8 +49,6 @@ pub(crate) struct Staging {
     dropped: u32,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
-    /// Power-of-two size if taken from `SPARE` pool (`0` if unpooled).
-    pooled: u64,
     memory: *const u8,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
@@ -520,16 +519,19 @@ static STAGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::A
 impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        let Some((buffer, data, pooled)) = self.cpu.take() else {
+            return;
+        };
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
-        if self.pooled > 0 {
+        if pooled > 0 {
             let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-            if all.1 + self.pooled <= SPARE_MOST.0 {
+            if all.1 + pooled <= SPARE_MOST.0 {
                 all.0
-                    .entry(self.pooled)
+                    .entry(pooled)
                     .or_default()
-                    .push(Spare(self.buffer.clone(), self.data as usize));
-                all.1 += self.pooled;
+                    .push(Spare(buffer, data));
+                all.1 += pooled;
             }
         }
     }
@@ -618,10 +620,11 @@ pub(crate) fn let_go_idle() {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
+            let held = if s.cpu.get().is_some() { s.bytes } else { 0 };
             LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
+            LET_GO[1].fetch_add(held, Relaxed);
             went += 1;
-            bytes += s.bytes;
+            bytes += held;
         }
         keep
     });
@@ -791,6 +794,31 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         list.defer_texture(staging);
         return;
     }
+    // (victory-memory-stack 0003) Route to GPU compute detile ring when enabled;
+    // falls back transparently to a lazy CPU staging buffer on refusal.
+    let routed = route(
+        &staging,
+        || {
+            crate::detile::reserve(
+                &staging.layout,
+                &staging.subs(),
+                staging.layout.size,
+                staging.bytes,
+            )
+        },
+        |bytes| host().and_then(|host| staging_buffer(host, bytes)),
+    );
+    let staging_buffer = match routed {
+        Route::Card(upload) => {
+            upload_on_card(list, resource, texture, staging, upload);
+            return;
+        }
+        Route::Nothing => return,
+        Route::Cpu => match staging.cpu.get() {
+            Some((buffer, _, _)) => buffer,
+            None => return,
+        },
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
     const COPY_DEST: u32 = 0x400;
@@ -802,7 +830,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe { (staging_buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -835,7 +863,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+            pResource: unsafe { std::mem::transmute_copy(staging_buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: *footprint,
@@ -1292,20 +1320,11 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        // Levels on demand: which levels are the title's is judged here,
-        // once, for what the staging buffer holds from now on. The step
-        // that gives levels their memory goes by this answer.
-        let held = if self.on_demand {
-            use std::sync::atomic::Ordering::Relaxed;
-            let judged = self.judgement();
-            self.judged[0].store(judged[0], Relaxed);
-            self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
-            self.detiled.store(held, Relaxed);
-            held
-        } else {
-            u32::MAX
+        let held = self.judge_levels();
+        let Some(&(_, data, _)) = self.cpu.get() else {
+            return;
         };
+        let data = data as *mut u8;
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1321,7 +1340,7 @@ impl Staging {
             let len = pitch * rows as usize * f.Depth as usize;
             // SAFETY: the subresource's part of the mapped staging buffer.
             let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
@@ -1338,6 +1357,223 @@ impl Staging {
                 return;
             }
         }
+    }
+
+    fn judge_levels(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.on_demand {
+            return u32::MAX;
+        }
+        let judged = self.judgement();
+        self.judged[0].store(judged[0], Relaxed);
+        self.judged[1].store(judged[1], Relaxed);
+        let held = self.held_levels(judged);
+        self.detiled.store(held, Relaxed);
+        held
+    }
+
+    fn ensure_cpu(
+        &self,
+        make: impl FnOnce(u64) -> Option<(ID3D12Resource, *mut u8, u64)>,
+    ) -> bool {
+        if self.cpu.get().is_some() {
+            return true;
+        }
+        let Some((buffer, data, pooled)) = make(self.bytes) else {
+            return false;
+        };
+        let memory = self.memory as usize;
+        crate::host::name(&buffer, || {
+            format!("staging of {memory:#x} (detiled on the CPU after all)")
+        });
+        if self.cpu.set((buffer, data as usize, pooled)).is_ok() {
+            use std::sync::atomic::Ordering::Relaxed;
+            STAGED[0].fetch_add(1, Relaxed);
+            STAGED[1].fetch_add(self.bytes, Relaxed);
+            self.forget();
+            self.dirty.store(true, Relaxed);
+        }
+        true
+    }
+
+    fn subs(&self) -> Vec<crate::detile::Sub> {
+        self.footprints
+            .iter()
+            .zip(&self.rows)
+            .enumerate()
+            .map(|(i, (f, &rows))| {
+                let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
+                crate::detile::Sub {
+                    mip: mip + self.dropped,
+                    slice,
+                    offset: f.Offset,
+                    row_pitch: u64::from(f.Footprint.RowPitch),
+                    rows,
+                    depth: f.Footprint.Depth,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn gpu_fill(&self, upload: &Arc<crate::detile::Upload>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if upload.in_flight() {
+            crate::detile::reuse(upload);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let (start, size) = (self.memory as usize, self.layout.size as usize);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = crate::watch::writes(start, start + size, false)
+            .or_else(|| crate::watch::writes(start, start + size, true));
+        if let Some((now, _)) = asked {
+            last.asked = now;
+        }
+        with_read(size, |read| {
+            crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            last.hash = Some(fast_hash64(read));
+            let held = self.judge_levels();
+            let expected = if crate::detile::check_due() {
+                self.expected(read, held)
+            } else {
+                None
+            };
+            crate::detile::fill(
+                upload,
+                &read[..(upload.raw_len() as usize).min(size)],
+                held,
+                expected,
+            );
+        });
+        drop(last);
+        let preparing = &crate::host::PREPARING;
+        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        preparing[3].fetch_add(size as u64, Relaxed);
+    }
+
+    fn expected(&self, read: &[u8], held: u32) -> Option<crate::detile::Expected> {
+        let mut bytes = vec![0u8; self.bytes as usize];
+        let mut ranges = Vec::new();
+        let n = u64::from(self.layout.desc.element_bytes);
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
+            let title_mip = mip + self.dropped;
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let at = footprint.Offset as usize;
+            let len = (pitch * rows as usize * f.Depth as usize).min(bytes.len().saturating_sub(at));
+            if mip < 32 && held & (1 << mip) == 0 {
+                ranges.push((at as u64, len as u64));
+                continue;
+            }
+            self.layout
+                .detile(read, title_mip, slice, bytes.get_mut(at..at + len)?, pitch, pitch * rows as usize)
+                .ok()?;
+            let m = self.layout.mips.get(title_mip as usize)?;
+            for z in 0..u64::from(m.depth) {
+                for y in 0..u64::from(m.height) {
+                    ranges.push((
+                        at as u64 + z * (pitch as u64 * u64::from(rows)) + y * pitch as u64,
+                        u64::from(m.width) * n,
+                    ));
+                }
+            }
+        }
+        Some(crate::detile::Expected {
+            bytes,
+            ranges,
+            what: format!("{:?} at {:#x}", self.layout.desc, self.memory as usize),
+        })
+    }
+}
+
+enum Route {
+    Card(Arc<crate::detile::Upload>),
+    Cpu,
+    Nothing,
+}
+
+fn route(
+    staging: &Staging,
+    reserve: impl FnOnce() -> Result<Arc<crate::detile::Upload>, crate::detile::Why>,
+    make: impl FnOnce(u64) -> Option<(ID3D12Resource, *mut u8, u64)>,
+) -> Route {
+    if staging.cpu.get().is_some() {
+        return Route::Cpu;
+    }
+    match reserve() {
+        Ok(upload) => Route::Card(upload),
+        Err(why) => {
+            crate::detile::refused(why);
+            if staging.ensure_cpu(make) {
+                Route::Cpu
+            } else {
+                Route::Nothing
+            }
+        }
+    }
+}
+
+fn upload_on_card(
+    list: &HostList,
+    resource: This,
+    texture: &ID3D12Resource,
+    staging: Arc<Staging>,
+    upload: Arc<crate::detile::Upload>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(out) = crate::detile::out_buffer() else {
+        return;
+    };
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::TexUploads, 1);
+    const COPY_DEST: u32 = 0x400;
+    crate::list::ensure_state(list, resource, COPY_DEST);
+    for (i, footprint) in staging.footprints.iter().enumerate() {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: i as u32,
+            },
+        };
+        let mut placed = *footprint;
+        placed.Offset += upload.out_offset();
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: ring is not resized while `upload` is held by this list (`detile::fit`).
+            pResource: unsafe { std::mem::transmute_copy(&out) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: placed,
+            },
+        };
+        // SAFETY: an open list; both locations name live resources.
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    {
+        let staging = staging.clone();
+        list.defer_host(move || {
+            staging.uploaded.store(true, Relaxed);
+            staging.dirty.store(false, Relaxed);
+        });
+    }
+    list.defer_gpu_texture(staging.clone(), upload);
+    let on_demand = if staging.on_demand {
+        crate::resource::host_tiled(resource)
+    } else {
+        None
+    };
+    if let Some(on_demand) = on_demand {
+        list.defer_host(move || {
+            let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+            staging
+                .waiting
+                .store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
+            if waiting {
+                crate::descriptor::host::levels_waiting(staging.memory as u64);
+            }
+        });
     }
 }
 
@@ -1650,28 +1886,30 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
             Some(&mut total),
         );
     }
-    let (buffer, data, pooled) = staging_buffer(host, total)?;
-    crate::host::name(&buffer, || {
-        format!(
-            "staging of {resource:?} {}x{}x{} f{}",
-            d.Width, d.Height, d.DepthOrArraySize, d.Format.0
-        )
-    });
+    let cpu = std::sync::OnceLock::new();
+    if !(crate::detile::on() && crate::detile::ready()) {
+        let (buffer, data, pooled) = staging_buffer(host, total)?;
+        crate::host::name(&buffer, || {
+            format!(
+                "staging of {resource:?} {}x{}x{} f{}",
+                d.Width, d.Height, d.DepthOrArraySize, d.Format.0
+            )
+        });
+        STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+        let _ = cpu.set((buffer, data as usize, pooled));
+    }
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
-    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
-        buffer,
+        cpu,
         #[cfg(feature = "diagnostics")]
         size: total,
-        data,
         footprints,
         rows,
         layout,
         mips: u32::from(d.MipLevels),
         dropped: crate::resource::dropped(resource),
         bytes: total,
-        pooled,
         memory,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
