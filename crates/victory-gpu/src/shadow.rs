@@ -19,6 +19,21 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Incremented whenever an entry is removed from [`LOOSE`] or [`BUFFERS`] so
+/// per-worker / per-state shadow lookup caches can invalidate in O(1) without locking.
+static SHADOW_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Current shadow map epoch for lock-free cache invalidation.
+#[inline]
+pub(crate) fn epoch() -> u64 {
+    SHADOW_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_epoch() {
+    SHADOW_EPOCH.fetch_add(1, Ordering::Release);
+}
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
@@ -2540,6 +2555,7 @@ pub(crate) fn let_go_idle() {
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
+        bump_epoch();
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -4039,7 +4055,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let removed = buffers().remove(&(start, resource));
+    if removed.is_some_and(|e| e.shadow.is_some()) {
+        bump_epoch();
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -4095,6 +4114,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64 + promoted;
+    if !gone.is_empty() || promoted > 0 {
+        bump_epoch();
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -4185,6 +4207,9 @@ pub(crate) fn in_place_take_private(
                 }
             }
         }
+    }
+    if !taken.is_empty() {
+        bump_epoch();
     }
     (taken, raw_ptrs)
 }
@@ -5152,6 +5177,15 @@ mod card_merge_tests {
         let a = super::recent_reach_with(&cache, 1000, 0x40_0000, 0x80_0000, |_, _| { calls += 1; 0x70_0000 });
         let b = super::recent_reach_with(&cache, 1000, 0x40_0000, 0x80_0000, |_, _| { calls += 1; 0x99_0000 });
         assert_eq!((a, b, calls), (0x70_0000, 0x70_0000, 1));
+    }
+
+    #[test]
+    fn shadow_epoch_starts_nonzero_and_advances_on_bump() {
+        let e0 = super::epoch();
+        assert!(e0 >= 1);
+        super::bump_epoch();
+        let e1 = super::epoch();
+        assert!(e1 > e0);
     }
 }
 

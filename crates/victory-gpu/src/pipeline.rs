@@ -888,6 +888,12 @@ pub(crate) fn library_removal_note() -> String {
     library::removal_note()
 }
 
+/// Telemetry line for static-sampler pipelines (`VICTORY_SAMPLERS_MADE`).
+#[cfg(windows)]
+pub(crate) fn samplers_line() {
+    library::samplers_line();
+}
+
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]

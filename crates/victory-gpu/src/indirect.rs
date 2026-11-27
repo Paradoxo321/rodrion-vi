@@ -317,6 +317,7 @@ impl MeshBatch {
             [0; 6],
             [src_gpu, offsets_gpu, dst_gpu, budget],
             1,
+            true,
         );
         Some(Self {
             copy,
@@ -582,6 +583,7 @@ fn record_clamp_as(
         constants,
         [src_gpu, count_gpu, dst_gpu, budget],
         records.div_ceil(64),
+        false,
     );
     true
 }
@@ -593,6 +595,7 @@ fn record_gpu_clamp(
     constants: [u32; 6],
     [src_gpu, count_gpu, dst_gpu, budget]: [u64; 4],
     groups: u32,
+    grouped: bool,
 ) {
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` are
@@ -601,9 +604,15 @@ fn record_gpu_clamp(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
-    let waits = crate::copystat::barrier_test() & 2 == 0 && clamp_waits();
+    let base_waits = crate::copystat::barrier_test() & 2 == 0 && clamp_waits();
     #[cfg(not(feature = "diagnostics"))]
-    let waits = clamp_waits();
+    let base_waits = clamp_waits();
+    let batch_waits = clamp_batch_waits();
+    let (waits, emitted_batch) = clamp_waits_for(base_waits, grouped, batch_waits);
+    CLAMP_BATCH_STATS[usize::from(!grouped)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if emitted_batch {
+        CLAMP_BATCH_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let first = [
         uav_barrier(),
         transition(
@@ -662,6 +671,42 @@ fn done_on(list: &ID3D12GraphicsCommandList, scratch: &ID3D12Resource) {
 fn clamp_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_WAITS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_CLAMP_BATCH_WAITS=1` (default off): even with `VICTORY_CLAMP_WAITS=0`,
+/// emit UAV barriers once per grouped [`MeshBatch`] clamp (roughly tens of calls/frame
+/// instead of ~12,000), preventing GPU async argument-read overlap on complex meshes
+/// (such as stretched vehicle/boat meshes) without restoring per-draw stalls.
+pub(crate) fn clamp_batch_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_BATCH_WAITS").is_some_and(|v| v == "1"))
+}
+
+#[inline]
+fn clamp_waits_for(base_waits: bool, grouped: bool, batch_waits: bool) -> (bool, bool) {
+    let extra = !base_waits && grouped && batch_waits;
+    (base_waits || extra, extra)
+}
+
+/// `[0]` grouped mesh batches clamped, `[1]` ungrouped clamps, `[2]` batch UAV barrier pairs emitted.
+static CLAMP_BATCH_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Telemetry line for `VICTORY_CLAMP_BATCH_WAITS=1`.
+pub(crate) fn clamp_batch_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !clamp_batch_waits() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [batches, ungrouped, barriers] =
+        [0, 1, 2].map(|i| CLAMP_BATCH_STATS[i].swap(0, Relaxed) as f64 / f);
+    if batches + ungrouped > 0.0 {
+        tracing::info!(
+            "indirect clamp waits (VICTORY_CLAMP_BATCH_WAITS=1, CLAMP_WAITS={}) per frame: {batches:.1} mesh batches ({barriers:.1} UAV barriers), {ungrouped:.1} ungrouped",
+            u8::from(clamp_waits()),
+        );
+    }
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -1518,6 +1563,7 @@ void main() {
             [0; 6],
             [src_gpu, offsets_gpu, dst_gpu, budget_gpu],
             1,
+            true,
         );
         // SAFETY: commands recorded in title order; offsets written after dispatch.
         unsafe {
@@ -2302,5 +2348,14 @@ void work() {
             least.push(runs[0].0);
         }
         assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
+    }
+
+    #[test]
+    fn clamp_batch_waits_defaults_off_and_targets_only_grouped_batches() {
+        assert!(!super::clamp_batch_waits());
+        assert_eq!(super::clamp_waits_for(false, false, true), (false, false));
+        assert_eq!(super::clamp_waits_for(false, true, false), (false, false));
+        assert_eq!(super::clamp_waits_for(false, true, true), (true, true));
+        assert_eq!(super::clamp_waits_for(true, true, true), (true, false));
     }
 }

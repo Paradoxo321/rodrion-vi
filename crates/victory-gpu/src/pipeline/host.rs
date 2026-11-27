@@ -573,6 +573,9 @@ impl HostPipeline {
                 return None;
             }
         };
+        // (Fox T, `VICTORY_SAMPLERS_MADE`) Mark pipelines with static samplers so
+        // they compile each run instead of loading stale driver sampler indices.
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let dxils: Vec<Option<Arc<Vec<u8>>>> = stages.iter().map(|(s, _)| s.dxil()).collect();
         let code = |i: usize| {
             dxils.get(i).and_then(|d| d.as_ref()).map_or(

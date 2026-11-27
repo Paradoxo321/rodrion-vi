@@ -2336,6 +2336,12 @@ impl HostHeap {
         self.mirror_inner(index, handle, true, true)
     }
 
+    /// Same as [`mirror_for_heap`], using already-read `[tag, i, gen]` record words
+    /// so `heap_buffer_pass` avoids a redundant title-memory read per slot.
+    pub(crate) fn mirror_for_heap_words(&self, index: u32, handle: u64, words: [u32; 3]) -> Option<View> {
+        self.mirror_inner_words(index, handle, words, true, true)
+    }
+
     /// Mirrors slot `index` from already-copied descriptor bytes (`record`) when
     /// `VICTORY_DESC_MIRROR_COPIED=1`, returning immediately without `view_at`/clone
     /// or shard lock whenever `made_now[index]` already matches `[tag, i, gen]`.
@@ -2452,6 +2458,7 @@ impl HostHeap {
                 // time it got sharper.
                 if later
                     && keep_views()
+                    && made[pos] != 0
                     && view_at(made[pos] as u32, (made[pos] >> 32) as u32)
                         .is_some_and(|old| same_placed_texture(&old, &view))
                 {
@@ -2459,7 +2466,9 @@ impl HostHeap {
                     result = Some(view);
                 } else {
                     let new_key = if later { 0 } else { key };
-                    self.set_now(index, 0);
+                    if made[pos] != 0 {
+                        self.set_now(index, 0);
+                    }
                     made[pos] = new_key;
                     let kept = if later {
                         None
@@ -2484,7 +2493,9 @@ impl HostHeap {
                     } else {
                         self.keep(index, kept.flatten());
                     }
-                    self.set_now(index, new_key);
+                    if new_key != 0 {
+                        self.set_now(index, new_key);
+                    }
                     result = Some(view);
                 }
             } else {
@@ -2784,15 +2795,15 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     crate::shadow::find(address, len).map(|shadow| (shadow, address, len))
 }
 
-/// `VICTORY_HEAP_SHADOW_CACHE=1` (default off): per-worker 8-entry `(base, width)`
-/// shadow cache inside `heap_buffer_pass`, skipping repeated `shadow::find` lookups
-/// when many bindless buffer slots view offsets of the same large buffer.
+/// `VICTORY_HEAP_SHADOW_CACHE=1` (default off): per-worker 128-entry direct-mapped
+/// O(1) `(base, width)` shadow cache inside `heap_buffer_pass`, skipping repeated
+/// `shadow::find` lookups when bindless buffer slots view offsets of large buffers.
 pub(crate) fn heap_shadow_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SHADOW_CACHE").is_some_and(|v| v == "1"))
 }
 
-/// `[0]` cache hits, `[1]` cache misses in [`HeapShadowCache`].
+/// `[0]` cache hits, `[1]` cache misses in [`HeapShadowCache`] for `heap_buffer_pass`.
 pub(crate) static HEAP_SHADOW_CACHE_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -2812,23 +2823,83 @@ pub(crate) fn heap_shadow_cache_line(frames: f64) {
     }
 }
 
-/// Small 8-entry ring cache mapping `(base, width)` buffer extents to their resolved
-/// `(offset_of_base, Shadow)` for one worker during a single `heap_buffer_pass`.
+/// `VICTORY_TABLE_SHADOW_CACHE=1` (default off): per-`draw::State` 128-entry O(1)
+/// `(base, width)` shadow cache for `draw::readable` in descriptor tables,
+/// invalidated via [`crate::shadow::epoch`] and on list reset.
+pub(crate) fn table_shadow_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SHADOW_CACHE").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` cache hits, `[1]` cache misses in `draw::tables` [`HeapShadowCache`].
+pub(crate) static TABLE_SHADOW_CACHE_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Telemetry line for `VICTORY_TABLE_SHADOW_CACHE=1`.
+pub(crate) fn table_shadow_cache_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !table_shadow_cache() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [hits, misses] = [0, 1].map(|i| TABLE_SHADOW_CACHE_STATS[i].swap(0, Relaxed) as f64 / f);
+    if hits + misses > 0.0 {
+        let pct = hits * 100.0 / (hits + misses);
+        tracing::info!(
+            "table shadow cache (VICTORY_TABLE_SHADOW_CACHE=1) per frame: {hits:.0} hits, {misses:.0} misses ({pct:.1}% hit rate)"
+        );
+    }
+}
+
+const HEAP_SHADOW_CACHE_SETS: usize = 64;
+
+#[inline]
+fn extent_set(base: u64, width: u64) -> usize {
+    let h = ((base >> 12) ^ (width >> 12).rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h >> 58) as usize
+}
+
+/// 128-entry (64-set × 2-way PLRU) O(1) cache mapping `(base, width)` buffer extents
+/// to their resolved `(offset_of_base, Shadow)` for one worker or recording state.
+/// Storage allocates lazily on first lookup so disabled states cost zero memory.
 pub(crate) struct HeapShadowCache<S = std::sync::Arc<crate::shadow::Shadow>> {
-    entries: [(u64, u64, u64, Option<S>); 8],
-    next: usize,
+    entries: Vec<[(u64, u64, u64, Option<S>); 2]>,
+    lru: u64,
+    epoch: u64,
     hits: u64,
     misses: u64,
+}
+
+impl<S: Clone> Default for HeapShadowCache<S> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<S: Clone> HeapShadowCache<S> {
     pub(crate) fn new() -> Self {
         Self {
-            entries: std::array::from_fn(|_| (0, 0, 0, None)),
-            next: 0,
+            entries: Vec::new(),
+            lru: 0,
+            epoch: 0,
             hits: 0,
             misses: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.entries.clear();
+            self.lru = 0;
+            self.epoch = epoch;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.lru = 0;
     }
 
     pub(crate) fn get_or_find(
@@ -2837,39 +2908,49 @@ impl<S: Clone> HeapShadowCache<S> {
         width: u64,
         mut find: impl FnMut(u64, u64) -> Option<(u64, S)>,
     ) -> Option<(u64, S)> {
-        for (eb, ew, off, shadow) in &self.entries {
+        if self.entries.is_empty() {
+            self.entries
+                .resize_with(HEAP_SHADOW_CACHE_SETS, || [(0, 0, 0, None), (0, 0, 0, None)]);
+        }
+        let set = extent_set(base, width);
+        for (way, (eb, ew, off, shadow)) in self.entries[set].iter().enumerate() {
             if *eb == base && *ew == width && let Some(s) = shadow {
                 self.hits += 1;
+                // Mark the OTHER way as next eviction target (PLRU).
+                let other = (way ^ 1) as u64;
+                self.lru = (self.lru & !(1u64 << set)) | (other << set);
                 return Some((*off, s.clone()));
             }
         }
         self.misses += 1;
         let found = find(base, width)?;
-        self.entries[self.next] = (base, width, found.0, Some(found.1.clone()));
-        self.next = (self.next + 1) & 7;
+        let victim = ((self.lru >> set) & 1) as usize;
+        self.entries[set][victim] = (base, width, found.0, Some(found.1.clone()));
+        let other = (victim ^ 1) as u64;
+        self.lru = (self.lru & !(1u64 << set)) | (other << set);
         Some(found)
     }
 
-    pub(crate) fn flush_stats(&mut self) {
+    pub(crate) fn flush_stats_to(&mut self, stats: &[std::sync::atomic::AtomicU64; 2]) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.hits > 0 {
-            HEAP_SHADOW_CACHE_STATS[0].fetch_add(std::mem::take(&mut self.hits), Relaxed);
+            stats[0].fetch_add(std::mem::take(&mut self.hits), Relaxed);
         }
         if self.misses > 0 {
-            HEAP_SHADOW_CACHE_STATS[1].fetch_add(std::mem::take(&mut self.misses), Relaxed);
+            stats[1].fetch_add(std::mem::take(&mut self.misses), Relaxed);
         }
+    }
+
+    pub(crate) fn flush_stats(&mut self) {
+        self.flush_stats_to(&HEAP_SHADOW_CACHE_STATS);
     }
 }
 
-/// [`buffer_copy`] accelerated with a per-worker [`HeapShadowCache`] when
-/// `VICTORY_HEAP_SHADOW_CACHE=1`.
-pub(crate) fn buffer_copy_cached(
+fn buffer_copy_with_cache(
     view: &View,
     cache: &mut HeapShadowCache,
 ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    if !heap_shadow_cache() {
-        return buffer_copy(view);
-    }
+    cache.sync_epoch(crate::shadow::epoch());
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -2896,7 +2977,37 @@ pub(crate) fn buffer_copy_cached(
     if slim && saved_dup {
         HEAP_BUFFER_SLIM_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    resolved.or_else(|| crate::shadow::find(address, len).map(|shadow| (shadow, address, len)))
+    resolved.or_else(|| {
+        let (_, shadow) = cache.get_or_find(address, len, |a, l| {
+            let s = crate::shadow::find(a, l)?;
+            Some((s.offset(a), s))
+        })?;
+        Some((shadow, address, len))
+    })
+}
+
+/// [`buffer_copy`] accelerated with a per-worker [`HeapShadowCache`] when
+/// `VICTORY_HEAP_SHADOW_CACHE=1`.
+pub(crate) fn buffer_copy_cached(
+    view: &View,
+    cache: &mut HeapShadowCache,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if !heap_shadow_cache() {
+        return buffer_copy(view);
+    }
+    buffer_copy_with_cache(view, cache)
+}
+
+/// [`buffer_copy`] accelerated with a per-`draw::State` [`HeapShadowCache`] when
+/// `VICTORY_TABLE_SHADOW_CACHE=1`.
+pub(crate) fn buffer_copy_for_table(
+    view: &View,
+    cache: &mut HeapShadowCache,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if !table_shadow_cache() {
+        return buffer_copy(view);
+    }
+    buffer_copy_with_cache(view, cache)
 }
 
 /// `VICTORY_DESC_MIRROR_COPIED=1` (default off): in `sync_heaps`, pass the
@@ -4713,38 +4824,67 @@ mod phase3_slim_and_queue_marks_tests {
 
     #[test]
     fn heap_shadow_cache_hits_evicts_and_defaults_off() {
-        use super::{HeapShadowCache, desc_mirror_copied, heap_shadow_cache, parse_record_words};
+        use super::{
+            HeapShadowCache, desc_mirror_copied, extent_set, heap_shadow_cache,
+            parse_record_words, table_shadow_cache,
+        };
         assert!(!heap_shadow_cache());
         assert!(!desc_mirror_copied());
+        assert!(!table_shadow_cache());
 
         let mut cache = HeapShadowCache::<u32>::new();
+        cache.sync_epoch(1);
         let mut misses = 0u32;
-        for iter in 0..3u32 {
-            for idx in 0..6u64 {
+        for _iter in 0..3u32 {
+            for idx in 0..16u64 {
                 let base = 0x1000_0000 + idx * 0x10_0000;
                 let got = cache.get_or_find(base, 0x1000, |b, _| {
                     misses += 1;
                     Some((b + 16, misses))
                 });
-                assert_eq!(got, Some((base + 16, (idx + 1) as u32)));
+                assert!(got.is_some());
             }
-            let _ = iter;
         }
-        assert_eq!(misses, 6, "6 working-set entries must hit 100% after initial warmup");
+        assert!(misses <= 16, "working-set entries must stay cached within 64x2 cache (misses={misses})");
 
-        // Evict oldest after inserting 8 more entries.
-        for idx in 10..18u64 {
-            cache.get_or_find(0x2000_0000 + idx * 0x1000, 0x1000, |b, _| {
-                misses += 1;
-                Some((b, misses))
-            });
+        // 2-way set associativity keeps two colliding keys hot and evicts LRU on a 3rd.
+        let base_a = 0x3000_0000u64;
+        let set_a = extent_set(base_a, 0x1000);
+        let mut probe = base_a + 0x1000;
+        let mut find_in_set = || loop {
+            let candidate = probe;
+            probe += 0x1000;
+            if extent_set(candidate, 0x1000) == set_a {
+                return candidate;
+            }
+        };
+        let base_b = find_in_set();
+        let base_c = find_in_set();
+
+        cache.clear();
+        let before = misses;
+        for _ in 0..3 {
+            let _ = cache.get_or_find(base_a, 0x1000, |b, _| { misses += 1; Some((b, misses)) });
+            let _ = cache.get_or_find(base_b, 0x1000, |b, _| { misses += 1; Some((b, misses)) });
         }
-        let prev_misses = misses;
-        cache.get_or_find(0x1000_0000, 0x1000, |b, _| {
+        assert_eq!(misses, before + 2, "2 colliding keys in same set must both stay cached");
+        // Touch base_a so base_b is LRU, then insert base_c to evict base_b.
+        let _ = cache.get_or_find(base_a, 0x1000, |b, _| { misses += 1; Some((b, misses)) });
+        let _ = cache.get_or_find(base_c, 0x1000, |b, _| { misses += 1; Some((b, misses)) });
+        assert_eq!(misses, before + 3);
+        let _ = cache.get_or_find(base_a, 0x1000, |b, _| { misses += 1; Some((b, misses)) });
+        assert_eq!(misses, before + 3, "MRU way (base_a) must remain cached");
+        let _ = cache.get_or_find(base_b, 0x1000, |b, _| { misses += 1; Some((b, misses)) });
+        assert_eq!(misses, before + 4, "LRU way (base_b) must have been evicted by 3rd colliding key");
+
+        // Epoch advance clears cached entries immediately.
+        cache.sync_epoch(2);
+        let after_epoch = misses;
+        let _ = cache.get_or_find(base_a, 0x1000, |b, _| {
             misses += 1;
             Some((b, misses))
         });
-        assert_eq!(misses, prev_misses + 1, "8-entry ring must evict entries from earlier set");
+        assert_eq!(misses, after_epoch + 1);
 
         // `parse_record_words` extracts [tag, index, generation] from 32B descriptor records.
         let mut rec = [0u8; 32];

@@ -373,6 +373,9 @@ pub(crate) struct State {
     /// (`VICTORY_TABLE_MEMO`) Root views brought up to date in this list:
     /// `(address, srv)` -> `(epoch_after, host_gpu_address)`.
     view_memo: std::collections::HashMap<(u64, u8), (u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// (`VICTORY_TABLE_SHADOW_CACHE`) 128-entry direct-mapped cache of buffer
+    /// shadows resolved while preparing descriptor tables on this state.
+    table_shadow_cache: crate::descriptor::host::HeapShadowCache,
 }
 
 /// (`VICTORY_TABLE_MEMO`) A table entry as `readable` takes it: descriptor
@@ -528,6 +531,9 @@ impl State {
         self.root_uav_slots.clear();
         self.entry_memo.clear();
         self.view_memo.clear();
+        self.table_shadow_cache
+            .flush_stats_to(&crate::descriptor::host::TABLE_SHADOW_CACHE_STATS);
+        self.table_shadow_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -795,7 +801,11 @@ fn heap_buffer_pass(
                             out.push((index, None));
                             continue;
                         }
-                        let Some(view) = host.mirror_for_heap(index, handle) else {
+                        let Some(view) = (if slim {
+                            host.mirror_for_heap_words(index, handle, rec)
+                        } else {
+                            host.mirror_for_heap(index, handle)
+                        }) else {
                             out.push((index, None));
                             continue;
                         };
@@ -855,7 +865,11 @@ fn heap_buffer_pass(
                 ranges.forget(index);
                 continue;
             }
-            let Some(view) = host.mirror_for_heap(index, handle) else {
+            let Some(view) = (if slim {
+                host.mirror_for_heap_words(index, handle, rec)
+            } else {
+                host.mirror_for_heap(index, handle)
+            }) else {
                 ranges.forget(index);
                 continue;
             };
@@ -1010,6 +1024,8 @@ impl State {
     }
 
     pub(crate) fn reset(&mut self, pipeline: This) {
+        self.table_shadow_cache
+            .flush_stats_to(&crate::descriptor::host::TABLE_SHADOW_CACHE_STATS);
         *self = State::default();
         self.pipeline = pipeline as usize;
     }
@@ -1407,7 +1423,50 @@ impl State {
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+    /// With `VICTORY_PLANE_NOW=1`, a depth plane whose twin was written runs
+    /// its twin-to-plane pass immediately before the draw and rebinds state.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let done = self.prepare_for_once(list, indexed, mesh);
+        if done && self.planes_due(list) {
+            return self.prepare_for_once(list, indexed, mesh);
+        }
+        done
+    }
+
+    /// (Fox T, victory-scarlett 50bd954) Checks if the last bind read a depth
+    /// plane whose twin had pending writes; if `VICTORY_PLANE_NOW=1`, records
+    /// `pass_plane` immediately and replays host state so the caller rebinds.
+    fn planes_due(&mut self, list: &HostList) -> bool {
+        let late = list.take_plane_late();
+        if late.is_empty() {
+            return false;
+        }
+        crate::host::PLANE_LATE[0].fetch_add(late.len() as u64, Ordering::Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 30 {
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)
+                .map_or("", |p| p.name.as_str());
+            for (depth, _) in &late {
+                // SAFETY: a live texture.
+                let d = unsafe { depth.texture.GetDesc() };
+                tracing::warn!(
+                    %pipeline,
+                    depth = format_args!("{}x{}x{} format {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0),
+                    now = crate::host::plane_now(),
+                    "a depth plane used before the pass that gives it its twin's contents (VICTORY_PLANE_NOW=1: the pass before this use)"
+                );
+            }
+        }
+        if !crate::host::plane_now() {
+            return false;
+        }
+        list.planes_now(&late);
+        crate::host::PLANE_LATE[1].fetch_add(late.len() as u64, Ordering::Relaxed);
+        self.replay(list);
+        true
+    }
+
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2660,7 +2719,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -3198,11 +3257,11 @@ impl State {
         self.entry_end(list, memo, view.as_ref());
     }
 
-    fn table_entry_whole(&self, list: &HostList, u: &UsedResource, handle: u64) -> Option<View> {
+    fn table_entry_whole(&mut self, list: &HostList, u: &UsedResource, handle: u64) -> Option<View> {
         let heap = self.heap_of(handle)?;
         let (host, index) = (heap.host()?, heap.index(handle)?);
         let view = host.mirror(index, handle, true)?;
-        readable(list, u.kind, &view);
+        readable_cached(list, u.kind, &view, Some(&mut self.table_shadow_cache));
         // Up to date by this draw: not the texture pass's to make.
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
@@ -3316,7 +3375,7 @@ impl State {
                     }
                     let view = crate::descriptor::view(handle);
                     if let Some(view) = &view {
-                        readable(list, u.kind, view);
+                        readable_cached(list, u.kind, view, Some(&mut self.table_shadow_cache));
                     }
                     self.entry_end(list, memo, view.as_ref());
                 }
@@ -3332,7 +3391,7 @@ impl State {
                         if matches!(memo, EntryMemo::Skip) {
                             continue;
                         }
-                        readable(list, kind, &view);
+                        readable_cached(list, kind, &view, Some(&mut self.table_shadow_cache));
                         self.entry_end(list, memo, Some(&view));
                     }
                 }
@@ -3393,7 +3452,7 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            readable_cached(list, kind, &view, Some(&mut self.table_shadow_cache));
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -3419,6 +3478,8 @@ impl State {
             }
             made.push((slot, first * 32));
         }
+        self.table_shadow_cache
+            .flush_stats_to(&crate::descriptor::host::TABLE_SHADOW_CACHE_STATS);
         made
     }
 
@@ -3740,7 +3801,7 @@ impl State {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
                 MESH => self.prepare_for(list, false, true),
-                _ => self.bind(list, p, true),
+                _ => self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true)),
             };
             if !ran {
                 why("prepare failed");
@@ -3893,7 +3954,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true)),
             _ => false,
         };
         if !ran {
@@ -4039,12 +4100,25 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_cached(list, kind, view, None);
+}
+
+fn readable_cached(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    cache: Option<&mut crate::descriptor::host::HeapShadowCache>,
+) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    let resolved = match cache {
+        Some(cache) => crate::descriptor::host::buffer_copy_for_table(view, cache),
+        None => crate::descriptor::host::buffer_copy(view),
+    };
+    if let Some((shadow, address, len)) = resolved {
         shadow.refresh(list, address, len);
         list.buffer_state(
             &shadow.buffer,

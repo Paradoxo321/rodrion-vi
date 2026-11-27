@@ -1234,7 +1234,7 @@ namespace VictoryLauncher
                 // Section 3: Compact 2-column toggles
                 bool isM1 = (_engine == 1);
                 DrawCheck(g, _chkUnified, _unifiedMemory, L10n.T("Memória Unificada (Tiled)", "Unified Memory (Tiled)"), UiTheme.Cyan, _hoverCtrl == 10, isM1);
-                DrawCheck(g, _chkBoost, _cpuGpuBoost, L10n.T("Boost CPU↔GPU (v1.8)", "CPU↔GPU Boost (v1.8)"), UiTheme.Green, _hoverCtrl == 11, isM1);
+                DrawCheck(g, _chkBoost, _cpuGpuBoost, L10n.T("Boost CPU↔GPU (v1.9)", "CPU↔GPU Boost (v1.9)"), UiTheme.Green, _hoverCtrl == 11, isM1);
                 DrawCheck(g, _chkLite, _liteGraphics, isM1 ? L10n.T("Modo Gráfico Leve", "Lite Graphics Mode") : L10n.T("Baixa Memória (512px)", "Low Memory (512px)"), UiTheme.Amber, _hoverCtrl == 12, true);
                 DrawCheck(g, _chkHud, _enableHud, L10n.T("HUD de FPS", "FPS Overlay HUD"), UiTheme.Cyan, _hoverCtrl == 13, true);
 

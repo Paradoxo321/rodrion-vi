@@ -877,6 +877,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (Fox T, victory-scarlett 50bd954) Depth planes used since the last draw
+    /// or dispatch before the pass that gives them their twin's contents:
+    /// for logging and immediate pass under `VICTORY_PLANE_NOW=1`.
+    plane_late: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -918,6 +922,19 @@ fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
+
+/// (Fox T, victory-scarlett 50bd954) `VICTORY_PLANE_NOW=1` (default off):
+/// a depth plane whose twin a list wrote is given the twin's contents
+/// (`HostList::pass_plane`) immediately before the draw or dispatch that next
+/// uses it, instead of waiting until the list closes.
+pub(crate) fn plane_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` depth planes used before their twin-to-plane pass, `[1]` fixed immediately via `VICTORY_PLANE_NOW=1`.
+pub(crate) static PLANE_LATE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -4117,6 +4134,7 @@ impl Host {
                 states: Mutex::default(),
                 buffers: Mutex::default(),
                 twins: Mutex::default(),
+                plane_late: Mutex::default(),
                 prelude,
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -6450,6 +6468,7 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6617,8 +6636,14 @@ impl HostList {
         // the plane as it was; the pass runs when the list closes
         // (`twins_to_depth`). Counted.
         if copy && !colour && twin.plane.is_some() {
-            u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            self.plane_late
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((depth.clone(), twin.clone()));
+            if !plane_now() {
+                u.late = true;
+            }
         }
         drop(twins);
         if copy {
@@ -6707,6 +6732,31 @@ impl HostList {
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
         }
+    }
+
+    /// (Fox T) Depth planes used before their twin-to-plane pass since the last call.
+    pub(crate) fn take_plane_late(
+        &self,
+    ) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)> {
+        let mut late = self.plane_late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *late)
+        }
+    }
+
+    /// (Fox T, `VICTORY_PLANE_NOW=1`) Records now the pass that draws each
+    /// plane's twin into the plane (`pass_plane`). The caller replays state
+    /// (`draw::State::replay`) and rebinds before the draw/dispatch runs.
+    pub(crate) fn planes_now(
+        &self,
+        late: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)],
+    ) {
+        for (depth, twin) in late {
+            self.pass_plane(depth, twin);
+        }
+        self.changed_something();
     }
 
     /// A draw or dispatch being prepared writes title texture `resource`
@@ -8606,9 +8656,21 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         crate::descriptor::host::heap_buffer_slim_line(frames);
         crate::descriptor::host::heap_shadow_cache_line(frames);
+        crate::descriptor::host::table_shadow_cache_line(frames);
         crate::descriptor::host::desc_mirror_copied_line(frames);
         crate::descriptor::host::queue_marks_line(frames);
         inplace_fast_ready_line(frames);
+        crate::pipeline::samplers_line();
+        crate::indirect::clamp_batch_line(frames);
+        {
+            let [late, now] =
+                [0, 1].map(|i| PLANE_LATE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if late > 0.0 {
+                tracing::info!(
+                    "depth planes used before the pass that gives them their twin per frame: {late:.2}, given it before that use (VICTORY_PLANE_NOW=1) {now:.2}"
+                );
+            }
+        }
         crate::watch::fast_stats_line(frames);
         crate::tiled::fast_sync_line(frames);
         {
@@ -10165,5 +10227,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // 3. Copy touching non-in-place range -> returns None to fall back to `relay_wait`.
         let steps_non_ip = [Step::Copy(0xa_0000_0000, non_ip + 64, 128)];
         assert_eq!(inplace_only_fence_for_steps(&non_inplace, &in_flight_inplace, &steps_non_ip), None);
+    }
+
+    #[test]
+    fn plane_now_defaults_off() {
+        assert!(!super::plane_now());
     }
 }
