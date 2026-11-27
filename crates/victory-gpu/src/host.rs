@@ -168,7 +168,11 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
     const HIGH_MS: u64 = 2_000;
-    let Some(avail) = avail_phys else {
+    let effective = match (avail_phys, crate::residency::headroom()) {
+        (Some(p), Some(h)) => Some(p.min(h)),
+        (p, h) => p.or(h),
+    };
+    let Some(avail) = effective else {
         return NORMAL_MS;
     };
     if avail < 2 * GIB {
@@ -217,6 +221,13 @@ fn sweep() {
             .is_err()
     {
         return;
+    }
+    crate::residency::refresh();
+    if crate::residency::tight_ram() || crate::residency::pressured() {
+        crate::texture::trim_spare_staging();
+    }
+    if crate::residency::trim_needed() || crate::residency::tight_ram() {
+        crate::shadow::evict_unused();
     }
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();

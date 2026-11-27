@@ -133,8 +133,13 @@ pub(crate) struct Picked<C> {
     full: bool,
     /// Interval for scanning all kept slots for past-the-API record changes.
     scan_every: u64,
-    /// Spread periodic re-scans across frames (`VICTORY_HEAP_SPREAD=1`).
+    /// Spread periodic re-scans across frames in O(N/P) (`VICTORY_HEAP_SPREAD=1`).
     spread: bool,
+    /// Pre-partitioned buckets for O(N/P) spread scans (no full HashMap walk per frame).
+    scan_buckets: Vec<Vec<u32>>,
+    full_buckets: Vec<Vec<u32>>,
+    orphan_buckets: Vec<Vec<u32>>,
+    orphan_scan_buckets: Vec<Vec<u32>>,
 }
 
 impl<C: Clone> Picked<C> {
@@ -152,6 +157,17 @@ impl<C: Clone> Picked<C> {
     }
 
     pub(crate) fn with_options(full: bool, scan_every: u64, spread: bool) -> Self {
+        let scan_every = scan_every.max(1);
+        let (scan_buckets, full_buckets, orphan_buckets, orphan_scan_buckets) = if spread {
+            (
+                vec![Vec::new(); scan_every as usize],
+                vec![Vec::new(); FULL_EVERY as usize],
+                vec![Vec::new(); ORPHANS_EVERY as usize],
+                vec![Vec::new(); scan_every as usize],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
         Picked {
             passes: 0,
             slots: FastMap::default(),
@@ -160,8 +176,12 @@ impl<C: Clone> Picked<C> {
             by_entry: FastMap::default(),
             forgotten: None,
             full,
-            scan_every: scan_every.max(1),
+            scan_every,
             spread,
+            scan_buckets,
+            full_buckets,
+            orphan_buckets,
+            orphan_scan_buckets,
         }
     }
 
@@ -255,24 +275,58 @@ impl<C: Clone> Picked<C> {
             }
         }
         if self.spread {
-            let full_bucket = pass % FULL_EVERY;
-            let scan_bucket = pass % self.scan_every;
-            let orphan_bucket = pass % ORPHANS_EVERY;
-            for (&slot, kept) in &self.slots {
-                let s = u64::from(slot);
-                if s % FULL_EVERY == full_bucket
-                    || (s % self.scan_every == scan_bucket && record(slot) != Some(kept.record))
-                {
-                    due.insert(slot);
-                }
+            let full_bucket = (pass % FULL_EVERY) as usize;
+            let scan_bucket = (pass % self.scan_every) as usize;
+            let orphan_bucket = (pass % ORPHANS_EVERY) as usize;
+            // O(N / FULL_EVERY) safety-net bucket (lazy prune of removed slots)
+            if let Some(bucket) = self.full_buckets.get_mut(full_bucket) {
+                let slots = &self.slots;
+                bucket.retain(|&slot| {
+                    if slots.contains_key(&slot) {
+                        due.insert(slot);
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
-            for (&slot, &seen) in &self.orphans {
-                let s = u64::from(slot);
-                if s % ORPHANS_EVERY == orphan_bucket
-                    || (s % self.scan_every == scan_bucket && record(slot) != Some(seen))
-                {
-                    due.insert(slot);
-                }
+            // O(N / scan_every) record-change scan bucket (e.g. 1/48th of slots/frame)
+            if let Some(bucket) = self.scan_buckets.get_mut(scan_bucket) {
+                let slots = &self.slots;
+                bucket.retain(|&slot| {
+                    let Some(kept) = slots.get(&slot) else {
+                        return false;
+                    };
+                    if record(slot) != Some(kept.record) {
+                        due.insert(slot);
+                    }
+                    true
+                });
+            }
+            // O(orphans / ORPHANS_EVERY) orphan retry bucket
+            if let Some(bucket) = self.orphan_buckets.get_mut(orphan_bucket) {
+                let orphans = &self.orphans;
+                bucket.retain(|&slot| {
+                    if orphans.contains_key(&slot) {
+                        due.insert(slot);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            // O(orphans / scan_every) orphan record-change bucket
+            if let Some(bucket) = self.orphan_scan_buckets.get_mut(scan_bucket) {
+                let orphans = &self.orphans;
+                bucket.retain(|&slot| {
+                    let Some(&seen) = orphans.get(&slot) else {
+                        return false;
+                    };
+                    if record(slot) != Some(seen) {
+                        due.insert(slot);
+                    }
+                    true
+                });
             }
         } else {
             if pass.is_multiple_of(self.scan_every) {
@@ -306,6 +360,18 @@ impl<C: Clone> Picked<C> {
         self.copies.clear();
         self.orphans.clear();
         self.by_entry.clear();
+        for b in &mut self.scan_buckets {
+            b.clear();
+        }
+        for b in &mut self.full_buckets {
+            b.clear();
+        }
+        for b in &mut self.orphan_buckets {
+            b.clear();
+        }
+        for b in &mut self.orphan_scan_buckets {
+            b.clear();
+        }
     }
 
     /// What slot `slot` held is let go (it is looked at now).
@@ -338,9 +404,15 @@ impl<C: Clone> Picked<C> {
         entry: Option<u32>,
         unordered: bool,
     ) {
+        let was_present = self.slots.contains_key(&slot);
         self.forget(slot);
         self.note_entry(slot, entry);
         self.slots.insert(slot, Slot { copy: key, from, to, record, unordered });
+        if self.spread && !was_present {
+            let s = u64::from(slot);
+            self.scan_buckets[(s % self.scan_every) as usize].push(slot);
+            self.full_buckets[(s % FULL_EVERY) as usize].push(slot);
+        }
         let c = self.copies.entry(key).or_insert_with(|| Copy {
             copy: copy.clone(),
             slots: FastSet::default(),
@@ -384,9 +456,15 @@ impl<C: Clone> Picked<C> {
 
     /// Slot `slot` holds a buffer view whose memory has no host copy yet.
     pub(crate) fn orphan(&mut self, slot: u32, record: Record, entry: Option<u32>) {
+        let was_orphan = self.orphans.contains_key(&slot);
         self.forget(slot);
         self.note_entry(slot, entry);
         self.orphans.insert(slot, record);
+        if self.spread && !was_orphan {
+            let s = u64::from(slot);
+            self.orphan_buckets[(s % ORPHANS_EVERY) as usize].push(slot);
+            self.orphan_scan_buckets[(s % self.scan_every) as usize].push(slot);
+        }
     }
 
     fn note_entry(&mut self, slot: u32, entry: Option<u32>) {

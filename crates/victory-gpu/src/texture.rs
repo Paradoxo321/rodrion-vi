@@ -565,6 +565,40 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
+/// Total bytes currently held by active texture staging buffers + idle spare pool.
+pub(crate) fn live_staging_bytes() -> u64 {
+    let active = STAGING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |m| m.values().map(|s| s.bytes).sum());
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).1;
+    active.saturating_add(spare)
+}
+
+/// Releases all idle upload buffers kept in the `SPARE` pool under RAM pressure
+/// (frees up to 256 MiB immediately without touching any active texture).
+pub(crate) fn trim_spare_staging() {
+    let (dropped, bytes) = {
+        let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if all.1 == 0 {
+            return;
+        }
+        let bytes = all.1;
+        let count: usize = all.0.values().map(Vec::len).sum();
+        all.0.clear();
+        all.1 = 0;
+        (count, bytes)
+    };
+    if dropped > 0 {
+        tracing::info!(
+            dropped,
+            freed_mb = bytes >> 20,
+            "residency: dropped spare texture staging pool under RAM pressure"
+        );
+    }
+}
+
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;

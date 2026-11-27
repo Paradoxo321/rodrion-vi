@@ -848,8 +848,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM1).ToString("dd/MM HH:mm");
                 _m1Builds.Add(new BuildEntry
                 {
-                    Name = "Atual (v2.3.0)",
-                    Meta = "KLBF Lab 39 • PORT_CBV + WC Skip • " + dt,
+                    Name = "Atual (v2.4.0)",
+                    Meta = "KLBF Lab 39 • RAM/VRAM Residency + Iluminação Direcional • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor1Ps1,
                     ExePath = liveM1,
@@ -981,10 +981,10 @@ namespace VictoryLauncher
         private void InitPresets()
         {
             _m1Presets.Clear();
-            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 + FrameGen", TitleEn = "FSR 2.4 + FrameGen", SubPt = "720p • Maior fluidez no Motor 1", SubEn = "720p • Highest smoothness on Engine 1", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "-FrameGen -Res720p" });
-            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4", TitleEn = "FSR 2.4", SubPt = "720p • Sem geração de quadros", SubEn = "720p • No frame generation", TagPt = "720p", TagEn = "720p", TagColor = UiTheme.Cyan, Args = "-Res720p" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 + FrameGen (Equilibrado)", TitleEn = "FSR 2.4 + FrameGen (Balanced)", SubPt = "720p • Maior fluidez + ms estável • Iluminação direcional", SubEn = "720p • Highest smoothness + stable ms • Directional lighting", TagPt = "RECOMENDADO", TagEn = "RECOMMENDED", TagColor = UiTheme.Green, Args = "-FrameGen -Res720p" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "Alta Qualidade Gráfica + FrameGen", TitleEn = "High Graphics Quality + FrameGen", SubPt = "1080p • Texturas Full (Mips 0) + Reflexos + Atmosfera + FG", SubEn = "1080p • Full textures (Mips 0) + Reflections + Air + FG", TagPt = "QUALIDADE+", TagEn = "HIGH GFX", TagColor = UiTheme.Pink, Args = "-HighGraphics -FrameGen" });
+            _m1Presets.Add(new PresetEntry { TitlePt = "Alta Qualidade Gráfica (Sem FG)", TitleEn = "High Graphics Quality (No FG)", SubPt = "1080p • Máxima nitidez, iluminação direcional e menor latência", SubEn = "1080p • Max sharpness, directional lighting & lowest latency", TagPt = "1080p HQ", TagEn = "1080p HQ", TagColor = UiTheme.Cyan, Args = "-HighGraphics" });
             _m1Presets.Add(new PresetEntry { TitlePt = "Simple Ultraleve", TitleEn = "Simple Ultralight", SubPt = "720p • Menor consumo de RAM e VRAM", SubEn = "720p • Lowest RAM & VRAM usage", TagPt = "LEVE", TagEn = "LIGHT", TagColor = UiTheme.Blue, Args = "-SimpleUpscale -Res720p" });
-            _m1Presets.Add(new PresetEntry { TitlePt = "FSR 2.4 Full HD", TitleEn = "FSR 2.4 Full HD", SubPt = "1080p • Resolução nativa", SubEn = "1080p • Native resolution", TagPt = "1080p", TagEn = "1080p", TagColor = UiTheme.Slate, Args = "" });
             _m1Presets.Add(new PresetEntry { TitlePt = "Modo Seguro", TitleEn = "Safe Mode", SubPt = "720p • Flags conservadoras", SubEn = "720p • Conservative flags", TagPt = "SAFE", TagEn = "SAFE", TagColor = UiTheme.Amber, Args = "-Safe -Res720p" });
 
             _m2Presets.Clear();
@@ -1118,7 +1118,7 @@ namespace VictoryLauncher
             try
             {
                 Directory.CreateDirectory(DataDir);
-                string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual (v2.3.0)";
+                string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual (v2.4.0)";
                 string buildNameM2 = (_selectedBuildM2 >= 0 && _selectedBuildM2 < _m2Builds.Count) ? _m2Builds[_selectedBuildM2].Name : "BigCheese-AMD v2.0";
                 File.WriteAllLines(ConfigPath, new[]
                 {
@@ -1296,13 +1296,13 @@ namespace VictoryLauncher
                 DrawEngineCard(
                     g, _eng1Rect,
                     L10n.T("MOTOR 1 · KLBF", "ENGINE 1 · KLBF"),
-                    "Tiled Pool • v2.3 PORT_CBV",
-                    "", UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
+                    "v2.4.0 • RAM/VRAM + Visual",
+                    L10n.T("PRINCIPAL", "MAIN"), UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng2Rect,
                     L10n.T("MOTOR 2 · BIGCHEESE", "ENGINE 2 · BIGCHEESE"),
-                    "AMD FSR3 + FG3 • 16GB RAM",
-                    L10n.T("NOVO", "NEW"), UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fItem, fMicro, fMicro, sfC);
+                    "AMD FSR3 + FG3 • Experimental",
+                    "", UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fItem, fMicro, fMicro, sfC);
 
                 // Section 1: Clickable Version Dropdown Bar
                 var builds = ActiveBuilds;

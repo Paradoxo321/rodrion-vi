@@ -61,9 +61,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    /// Its result gets the least indirect light ([`crate::ambient`]).
+    /// Its part in the directional indirect light / reflections / air stand-in (`crate::ambient`).
     #[cfg(windows)]
-    pub(crate) resolves_light: bool,
+    pub(crate) ambient: Option<crate::ambient::Role>,
     /// Precomputed Lite Graphics skip tag (`VICTORY_LITE_GFX=1`), evaluated once
     /// at shader creation (0 ns per draw call).
     #[cfg(windows)]
@@ -126,7 +126,7 @@ impl Shader {
             hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
             container: bytes.to_vec(),
             #[cfg(windows)]
-            resolves_light: crate::ambient::resolves_light(bytes),
+            ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             #[cfg(windows)]
             lite_tag: detect_lite_tag(bytes),
             #[cfg(windows)]

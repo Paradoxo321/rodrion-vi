@@ -490,7 +490,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
         std::env::var("VICTORY_CARD_WINDOWS_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(82, |p| p.clamp(50, 88))
+            .map_or(82, |p| p.clamp(50, 92))
     });
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * pct
@@ -2683,6 +2683,107 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Total bytes of non-placed buffer shadow copies currently alive in `BUFFERS`.
+pub(crate) fn live_span_bytes() -> u64 {
+    buffers_read()
+        .values()
+        .filter_map(|e| e.shadow.as_ref())
+        .filter(|s| s.place.is_none() && s.tiled.is_none())
+        .map(|s| s.len)
+        .sum()
+}
+
+/// Byte budget for idle `BUFFERS` shadow copies (`VICTORY_SHADOW_BUDGET_MB`,
+/// defaults to `1536 MiB` on `<= 32 GiB` hosts, tightening to `1024 MiB` under
+/// `tight_ram`; `"0"` disables).
+fn shadow_budget_bytes() -> Option<u64> {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let base = (*MB.get_or_init(|| match std::env::var("VICTORY_SHADOW_BUDGET_MB") {
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .map(|v| v.saturating_mul(1 << 20)),
+        Err(_) => crate::residency::is_32gb_host().then_some(1536 << 20),
+    }))?;
+    if crate::residency::tight_ram() {
+        Some(base.min(1024 << 20))
+    } else {
+        Some(base)
+    }
+}
+
+/// Evicts least-recently-used unreferenced `BUFFERS` shadow copies when live
+/// non-placed copies exceed [`shadow_budget_bytes`] (ported from BigCheese / cool_fox).
+pub(crate) fn evict_unused() {
+    let Some(budget) = shadow_budget_bytes() else {
+        return;
+    };
+    let (total, mut cands): (u64, Vec<((u64, usize), u64, u64)>) = {
+        let map = buffers_read();
+        let mut total = 0u64;
+        let mut cands = Vec::new();
+        for (&key, entry) in map.iter() {
+            let Some(shadow) = entry.shadow.as_ref() else { continue };
+            if shadow.place.is_some() || shadow.tiled.is_some() {
+                continue;
+            }
+            total = total.saturating_add(shadow.len);
+            if shadow.card.is_none()
+                && Arc::strong_count(shadow) == 1
+                && crate::host::references(&shadow.buffer) <= 1
+                && !shadow.writes_pending()
+            {
+                cands.push((key, shadow.used.load(Ordering::Relaxed), shadow.len));
+            }
+        }
+        (total, cands)
+    };
+    if total <= budget || cands.is_empty() {
+        return;
+    }
+    cands.sort_unstable_by_key(|&(_, seq, _)| seq);
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers();
+        let mut left = total;
+        let mut out = Vec::new();
+        for (key, _, _) in cands {
+            if left <= budget {
+                break;
+            }
+            let Some(entry) = map.get_mut(&key) else { continue };
+            let can = entry.shadow.as_ref().is_some_and(|shadow| {
+                shadow.place.is_none()
+                    && shadow.tiled.is_none()
+                    && shadow.card.is_none()
+                    && Arc::strong_count(shadow) == 1
+                    && crate::host::references(&shadow.buffer) <= 1
+                    && !shadow.writes_pending()
+            });
+            if can && let Some(shadow) = entry.shadow.take() {
+                left = left.saturating_sub(shadow.len);
+                out.push(shadow);
+            }
+        }
+        if !out.is_empty() {
+            bump_epoch();
+        }
+        out
+    };
+    if !gone.is_empty() {
+        tracing::info!(
+            evicted = gone.len(),
+            freed_mb = gone.iter().map(|s| s.len).sum::<u64>() >> 20,
+            budget_mb = budget >> 20,
+            "residency: evicted LRU unreferenced shadow buffer copies"
+        );
+        for shadow in gone {
+            crate::host::retire(shadow);
+        }
+    }
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
@@ -4538,7 +4639,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 drop(map);
                 return loose(address, end, len <= 1, any);
             }
-            Some((_, e)) if e.shadow.is_some() => return e.shadow.clone(),
+            Some((_, e)) if e.shadow.is_some() => {
+                if let Some(s) = &e.shadow {
+                    s.used.store(crate::host::moment(), Ordering::Relaxed);
+                }
+                return e.shadow.clone();
+            }
             Some(_) => {}
         }
     }

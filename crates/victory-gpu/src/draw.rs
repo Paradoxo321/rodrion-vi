@@ -384,6 +384,9 @@ pub(crate) struct State {
     /// (`VICTORY_TABLE_SHADOW_CACHE`) 128-entry direct-mapped cache of buffer
     /// shadows resolved while preparing descriptor tables on this state.
     table_shadow_cache: crate::descriptor::host::HeapShadowCache,
+    /// Dynamic descriptor table starts `(root_slot, byte_offset)` built for the
+    /// last dispatch tracked by `crate::ambient`.
+    ambient_tables: Vec<(u8, u32)>,
 }
 
 /// (`VICTORY_TABLE_MEMO`) A table entry as `readable` takes it: descriptor
@@ -1664,6 +1667,10 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
+            if stage.shader.ambient.is_some() {
+                self.ambient_tables.clear();
+                self.ambient_tables.extend(made.iter().copied());
+            }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
@@ -2327,17 +2334,32 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        let is_bake = PASS_BUDGET.get().is_some();
+        if !crate::residency::admit_texture_pass(is_bake) {
+            return;
+        }
         let pass_start = std::time::Instant::now();
         /// Bytes of texture memory staged per frame.
         // `VICTORY_TEXTURE_STAGE_MB` (or `VICTORY_TEXTURE_QUEUE_MB`) sets it, 1024 by
         // default: at 3-4 fps the fork's 192 left thousands of textures waiting for minutes.
         static PER_FRAME_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let per_frame: u64 = *PER_FRAME_MB.get_or_init(|| {
+        let base_per_frame: u64 = *PER_FRAME_MB.get_or_init(|| {
             ["VICTORY_TEXTURE_STAGE_MB", "VICTORY_TEXTURE_QUEUE_MB"]
                 .iter()
                 .find_map(|k| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()))
                 .unwrap_or(1024)
         }) << 20;
+        let per_frame = if crate::residency::on() {
+            crate::residency::prefetch_limit(
+                base_per_frame,
+                crate::residency::pressured(),
+                crate::residency::critical_commit(),
+                crate::residency::limited_host_ram(),
+                crate::texture::live_staging_bytes(),
+            )
+        } else {
+            base_per_frame
+        };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
@@ -2797,40 +2819,100 @@ impl State {
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if self.ambient(list, p) {
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
         }
     }
 
-    /// After a dispatch of `p`: the least indirect light while RT is off
-    /// ([`crate::ambient`], after Belobug / ka1qux 0f7fcb6).
-    fn ambient(&self, list: &HostList, p: &crate::pipeline::host::HostPipeline) -> bool {
-        let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light) else {
+    /// After a dispatch of `p`: directional indirect light, reflections bounds
+    /// and air scattering stand-in (`crate::ambient`, ported from `victory-amd`).
+    fn ambient(
+        &self,
+        list: &HostList,
+        p: &crate::pipeline::host::HostPipeline,
+        role: crate::ambient::Role,
+    ) -> bool {
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, REFLECTIONS_RESOLVE, Role, Views};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
-        let (slot, offset) = crate::ambient::LIGHT;
-        let light = stage
-            .translated()
-            .used
-            .iter()
-            .find(|u| {
-                u.kind == ResourceType::Uav
-                    && u.root == RootType::Table
-                    && (u.slot, u.table_offset_dwords) == (slot, offset)
-            })
-            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
-                Some(Root::Table(table)) => {
-                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-                }
-                _ => None,
-            });
-        let Some(crate::descriptor::View::Unordered(light, ..)) = light else {
-            once!("no ambient light: the program's light is not where it was");
+        let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
+        let image = match role {
+            Role::Resolve => entry(ResourceType::Uav, LIGHT),
+            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
+            Role::Air => entry(ResourceType::Uav, AIR),
+            Role::Reflect => REFLECTIONS_RESOLVE.iter().find_map(|&at| {
+                entry(ResourceType::Uav, at).filter(|(d, _)| {
+                    d.Format.0 == 42 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                })
+            }),
+            Role::Reflected => entry(ResourceType::Uav, REFLECTIONS),
+        };
+        let depth = match role {
+            Role::Resolve => entry(ResourceType::Srv, DEPTH),
+            Role::Radiance | Role::Air | Role::Reflect | Role::Reflected => image,
+        };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
-        crate::ambient::raise(list, light as This)
+        let format = if matches!(role, Role::Resolve | Role::Reflect | Role::Reflected) { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if of.Format.0 != format
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+            || volume != (role == Role::Air)
+        {
+            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            return false;
+        }
+        crate::ambient::after(
+            list,
+            role,
+            &Views {
+                image,
+                depth,
+                size: [of.Width as u32, of.Height],
+                slices: u32::from(of.DepthOrArraySize),
+            },
+        )
+    }
+
+    /// The view a shader of the bound pipeline reads through a table at
+    /// `(root_slot, dword_offset)`: its texture description and GPU handle in
+    /// the bound view heap.
+    fn table_view(
+        &self,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let heap = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()?;
+        t.used.iter().find(|u| {
+            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+            Some(m) => m.1,
+            None => self.user_value(compute, slot, RootType::Table, 0),
+        };
+        let host = crate::resource::host_resource(resource as This)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { host.GetDesc() };
+        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -4081,6 +4163,14 @@ impl State {
         }
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on()
+                && self.ambient(list, p, role)
+            {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                self.host_heaps = [0; 2];
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

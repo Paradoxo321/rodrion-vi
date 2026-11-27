@@ -1,168 +1,519 @@
-//! A least amount of indirect light, while the title's ray-traced light
-//! does not run.
+//! A stand-in for the indirect light the title traces rays for.
 //!
-//! The title's indirect diffuse light comes from probes it fills by tracing
-//! rays, which do not run here yet. Its compute program that resolves them
-//! leaves garbage instead (bright magenta on leaves, cloth and paper,
-//! blocks of colours indoors), and whatever the sun or a lamp does not reach
-//! directly is black. Right after that program, its output is replaced by a
-//! constant, which the title's own lighting then applies with the surfaces'
-//! colours. The program is told by a hash of the name its container carries
-//! (no name of the title's in this source).
+//! Ported from `victory-amd` / `VIctory-BigCheese`:
+//! - Reads the scene's own visible-surface radiance (`CS_CacheScreenSpaceRadiance`),
+//!   averages it into a 64x36 grid and gathers directional first-order spherical
+//!   harmonics across 160x90 probes with depth-aware bilateral weights and
+//!   screen-space crevice AO.
+//! - Filters uninitialized magenta garbage in indirect diffuse and glossy
+//!   reflections (`VICTORY_AMBIENT_REFLECT=<cap>[,<floor>]`) and caps unoccluded
+//!   indoor air scattering (`VICTORY_AMBIENT_AIR=<multiple>`).
+//! - Smoothly settles across frame rates and scene transitions
+//!   (`VICTORY_AMBIENT_SETTLE=<ms>[,<jump>[,<fresh>]]`, default `250,3`).
 //!
-//! `VICTORY_AMBIENT=<level>` sets it (0.6 by default, 0 for none); `off`
-//! keeps the title's own output.
-//! shortcut: the same light everywhere, from everywhere; gone once rays run.
-//!
-//! After Belobug/VIctory-Belobug-AMD (`ambient.rs`, GPL-3.0-or-later).
+//! `VICTORY_AMBIENT`:
+//! - unset: directional estimate at `0.6` (preserves Motor 1 default).
+//! - `0` or `off`: leaves the title's own output untouched.
+//! - a number (e.g. `0.8`): directional estimate scaled by that factor.
+//! - `constant:<level>`: flat constant ambient with crevice shading.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
-use crate::object::This;
 
-/// The program's name, as its container carries it: its length and its
-/// 64-bit FNV-1a, and the 3 bytes it starts with (every compute program's).
-const NAME: (usize, u64, &[u8; 3]) = (31, 0x29db_9b1e_7101_035a, b"CS_");
-
-/// Whether `container` is the program that resolves the indirect light.
-pub(crate) fn resolves_light(container: &[u8]) -> bool {
-    let (len, hash, start) = NAME;
-    container.windows(len).any(|w| w.starts_with(start) && fnv(w) == hash)
+/// Programs of the title the stand-in follows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Role {
+    /// Resolves the diffuse light (`CS_ScreenProbes_TemporalResolve_*`).
+    Resolve,
+    /// Keeps the light visible surfaces send out (`CS_CacheScreenSpaceRadiance_*`).
+    Radiance,
+    /// Adds the lamps' light to what the air scatters (`CS_AccumulateLocalLightInscatteringVolume_*`).
+    Air,
+    /// Resolves traced reflections (`CS_TemporalResolve2_Opaque`, `CS_TemporalResolve1_Alpha`).
+    Reflect,
+    /// Writes glossy reflections for the last time in a frame (`CS_UpdateHistory`).
+    Reflected,
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+/// The program's part in this, by its name in the container.
+pub(crate) fn role(container: &[u8]) -> Option<Role> {
+    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    if has(b"CS_TemporalResolve2_Opaque") || has(b"CS_TemporalResolve1_Alpha") {
+        Some(Role::Reflect)
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
+        Some(Role::Resolve)
+    } else if has(b"CS_CacheScreenSpaceRadiance") {
+        Some(Role::Radiance)
+    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
+        Some(Role::Air)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::Reflected)
+    } else {
+        None
+    }
 }
 
-/// Where it writes the indirect diffuse light (R9G9B9E5 as 32-bit
-/// integers): the table's user-data slot and the dword in it.
+/// Root parameter and dword offset in its descriptor table.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+pub(crate) const DEPTH: (u8, u32) = (0, 464);
+pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+pub(crate) const AIR: (u8, u32) = (1, 32);
+pub(crate) const REFLECTIONS_RESOLVE: [(u8, u32); 2] = [(1, 128), (1, 136)];
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
 
-/// 0.6 looked balanced where this was made. `VICTORY_AMBIENT=off` leaves
-/// what the title's program wrote; 0 is no indirect diffuse light at all.
-const DEFAULT: f32 = 0.6;
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Set {
+    Off,
+    Estimate(f32),
+    Constant(f32),
+}
 
-/// The level; `None` if off.
-pub(crate) fn level() -> Option<f32> {
-    static LEVEL: OnceLock<f32> = OnceLock::new();
-    let level = *LEVEL.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT").unwrap_or_default();
-        if set.trim() == "off" {
-            return -1.0;
+fn parse(set: &str) -> Set {
+    let set = set.trim();
+    if set.is_empty() {
+        return Set::Estimate(0.6);
+    }
+    if set == "0" || set.eq_ignore_ascii_case("off") {
+        return Set::Off;
+    }
+    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    match set.strip_prefix("constant:") {
+        Some(level) => number(level).map_or(Set::Off, Set::Constant),
+        None => number(set).map_or(Set::Off, Set::Estimate),
+    }
+}
+
+fn set() -> Set {
+    static SET: OnceLock<Set> = OnceLock::new();
+    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+}
+
+/// Whether the stand-in is on: enabled and the ray-tracing structure builder is off.
+pub(crate) fn on() -> bool {
+    set() != Set::Off && !crate::pipeline::builder_runs()
+}
+
+/// `VICTORY_AMBIENT_AIR=<multiple>` (unset or 0: off).
+fn air() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    })
+}
+
+/// `VICTORY_AMBIENT_REFLECT=<cap>[,<floor>]` (unset or 0/off: off).
+fn reflect_bounds() -> Option<[f32; 2]> {
+    static SET: OnceLock<Option<[f32; 2]>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let raw = std::env::var("VICTORY_AMBIENT_REFLECT").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return None;
         }
-        set.trim().parse().ok().filter(|l: &f32| l.is_finite() && *l >= 0.0).unwrap_or(DEFAULT)
-    });
-    (level >= 0.0).then_some(level)
+        let mut parts = trimmed.split(',').map(|p| p.trim().parse::<f32>().ok());
+        let cap = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
+        let floor = parts
+            .next()
+            .flatten()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
+            .min(cap);
+        Some([cap, floor])
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Settle {
+    ms: f32,
+    jump: f32,
+    fresh: f32,
+}
+
+fn settle() -> Option<Settle> {
+    static SET: OnceLock<Option<Settle>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3".to_owned());
+        let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
+        let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
+        let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
+        let fresh = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        Some(Settle { ms, jump, fresh })
+    })
+}
+
+fn follow(role: Role) -> f32 {
+    match settle() {
+        Some(settle) if role == Role::Radiance => 1.0 - (-frame_ms(role) / settle.ms).exp(),
+        _ => 0.04,
+    }
+}
+
+fn frame_ms(role: Role) -> f32 {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static DT: AtomicU32 = AtomicU32::new(0x4204_0000); // 33.0
+    if role != Role::Radiance {
+        return f32::from_bits(DT.load(Relaxed));
+    }
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if ASKED.swap(now, Relaxed) == now {
+        return f32::from_bits(DT.load(Relaxed));
+    }
+    let last = LAST.swap(now, Relaxed);
+    let dt = match now.saturating_sub(last) {
+        0 => 1.0,
+        dt if last == 0 || dt > 1000 => 33.0,
+        dt => dt as f32,
+    };
+    DT.store(dt.to_bits(), Relaxed);
+    dt
+}
+
+/// Strength and radius of the crevices' shade (`VICTORY_AMBIENT_SHADE=<strength>,<radius>`).
+fn shade() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let mut shade = [1.0, 0.6];
+        let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
+        for (to, v) in shade.iter_mut().zip(set.split(',')) {
+            if let Ok(v) = v.trim().parse() {
+                *to = v;
+            }
+        }
+        shade
+    })
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(UAV(u0))"
-cbuffer Floor : register(b0) { float level; float3 tint; };
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define CX 64
+#define CY 36
+#define CELLS (CX * CY)
+#define PX 160
+#define PY 90
+cbuffer Set : register(b0) {
+    float level; float constant; float strength; float radius;
+    float near; float tan_y; uint width; uint height;
+    float follow; float most; float air; uint probe;
+    float jump; float fresh; float dt;
+};
+Texture2D<float> depth : register(t0);
+RWStructuredBuffer<float4> cells : register(u1);
+RWStructuredBuffer<float4> points : register(u2);
+RWByteAddressBuffer stats : register(u3);
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 seen(int2 p, float2 size) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    float z = min(near / max(d, 1e-7), 1000.0);
+    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+}
+
+#ifdef KEEP
+RWTexture2D<float3> radiance : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void keep(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    radiance.GetDimensions(w, h);
+    float3 sum = 0;
+    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
+        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+        float3 c = max(radiance[p], 0.0);
+        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        sum += c / max(1.0, dot(c, LUMA) / 20.0);
+    }
+    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+}
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void mean() {
+    float3 sum = 0;
+    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float4 was = cells[CELLS];
+    float3 now = sum / CELLS;
+    float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
+    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+    float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+}
+#endif
+
+#ifdef PLACE
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void place(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+}
+#endif
+
+#ifdef GATHER
+[RootSignature(RS)]
+[numthreads(8, 2, 1)]
+void gather(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float4 c = cells[CELLS + 1 + i];
+        float3 L = cells[i].rgb;
+        float3 d = c.xyz - p;
+        float dd = dot(d, d);
+        float w = c.w / (dd + r2);
+        float3 dir = d / sqrt(dd + 0.25 * r2);
+        whole += w;
+        toward += w * dir;
+        light += w * L;
+        red += w * L.r * dir;
+        green += w * L.g * dir;
+        blue += w * L.b * dir;
+    }
+    whole = max(whole, 1e-6);
+    light /= whole;
+    toward /= whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red / whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+#endif
+
+#ifdef AIR
+RWTexture3D<float3> scattered : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void clear_air(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    scattered.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 3;
+    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float far = float(at.z) / float(d);
+    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float3 c = scattered[at];
+    float has = dot(c, LUMA);
+    if (has > cap) scattered[at] = c * (cap / has);
+}
+#endif
+
+#ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
 uint pack(float3 c) {
     c = clamp(c, 0.0, 65408.0);
-    float most = max(c.r, max(c.g, c.b));
-    int e = clamp(int(floor(log2(max(most, 1e-9)))) + 16, 0, 31);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
     float scale = exp2(float(24 - e));
-    if (most * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void main(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    if (at.x >= width || at.y >= height) return;
+    int2 p = int2(at.xy);
+    float3 c = seen(p, size);
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float open = 1.0;
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+        float sum = 0.0;
+        const int N = 12;
+        for (int i = 0; i < N; i++) {
+            float a = i * 2.399963 + noise * 6.2831853;
+            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+            float3 v = seen(p + int2(round(o)), size) - c;
+            float vv = dot(v, v);
+            float over = dot(v, n) - 0.004 * c.z - 0.005;
+            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+        }
+        open = saturate(1.0 - strength * 2.0 * sum / N);
+    }
+    float3 found;
+    if (constant > 0.0) {
+        found = float3(1.0, 0.98, 0.94) * constant * open;
+        light[p] = pack(found);
+        return;
+    }
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += w * points[at0];
+        sg += w * points[at0 + 1];
+        sb += w * points[at0 + 2];
+        sum += w;
+    }
+    float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found = clamp(found, 0.2 * all, 2.5 * all);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float3 was = unpack(light[p]);
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+    float top = max(dot(found, LUMA) * bound, 1e-6);
+    float has = dot(was, LUMA);
+    was *= min(1.0, top / max(has, 1e-6));
+    float3 written = max(was, found);
+    light[p] = pack(written);
+}
+#endif
+
+#ifdef REFLECT
+RWTexture2D<uint> light : register(u0);
+float3 unpack(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+uint pack(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void fix_reflect(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     light.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    // What the resolve left is not kept: without rays its inputs are never
-    // written and it holds whatever their memory did (bright magenta on
-    // translucent surfaces, blocks of colours indoors: run v6, 2026-11-25).
-    light[at.xy] = pack(tint * level);
+    int2 p = int2(at.xy);
+    float3 around = float3(1.0, 0.98, 0.94) * constant;
+    if (constant <= 0.0) {
+        float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        around = 0;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+            uint at0 = (q.y * PX + q.x) * 3;
+            around += b.x * b.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        }
+        around = lerp(around, cells[CELLS].rgb, 0.2) * level;
+    }
+    float base_luma = max(dot(around, LUMA), 1e-6);
+    float3 was = unpack(light[p]);
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    float has = dot(was, LUMA);
+    float cap = base_luma * air;
+    float floor_luma = base_luma * most;
+    float3 out_c = was;
+    if (has > cap) {
+        out_c = was * (cap / has);
+    } else if (floor_luma > 0.0 && has < floor_luma) {
+        out_c = around * most;
+    }
+    light[p] = pack(out_c);
 }
+#endif
 "#;
 
-/// Views, used in turn: more than the passes of every list in flight.
-const SLOTS: u32 = 1024;
+const CELLS: u64 = 64 * 36;
+const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
     root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    views: ID3D12DescriptorHeap,
-    step: u32,
-    next: AtomicU32,
+    keep: ID3D12PipelineState,
+    mean: ID3D12PipelineState,
+    place: ID3D12PipelineState,
+    gather: ID3D12PipelineState,
+    raise: ID3D12PipelineState,
+    air: ID3D12PipelineState,
+    reflect: ID3D12PipelineState,
+    cells: ID3D12Resource,
+    points: ID3D12Resource,
+    stats: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("ambient"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    let text = |b: &ID3DBlob| {
-        // SAFETY: the blob's own bytes.
-        unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) }
-            .to_vec()
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            tracing::warn!("ambient light: {}", String::from_utf8_lossy(&text(&errors)));
+fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    let mut root: Option<ID3D12RootSignature> = None;
+    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        // SAFETY: the root signature is inside the shader; plain creations.
+        unsafe {
+            if root.is_none() {
+                root = Some(device.CreateRootSignature(0, &code)?);
+            }
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&desc)
         }
-        return Err(e);
-    }
-    let code = text(&code.ok_or_else(windows::core::Error::empty)?);
-    // SAFETY: the root signature is inside the shader; plain creations.
-    unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: code.as_ptr().cast(),
-                BytecodeLength: code.len(),
-            },
-            ..Default::default()
-        })?;
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: kind,
-            NumDescriptors: SLOTS,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        })?;
-        Ok(Pass {
-            root,
-            pso,
-            views,
-            step: device.GetDescriptorHandleIncrementSize(kind),
-            next: AtomicU32::new(0),
-        })
-    }
+    };
+    let keep = pipeline("KEEP", s!("keep"))?;
+    let mean = pipeline("KEEP", s!("mean"))?;
+    let place = pipeline("PLACE", s!("place"))?;
+    let gather = pipeline("GATHER", s!("gather"))?;
+    let raise = pipeline("RAISE", s!("raise"))?;
+    let air = pipeline("AIR", s!("clear_air"))?;
+    let reflect = pipeline("REFLECT", s!("fix_reflect"))?;
+    let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    Ok(Pass {
+        root: root.ok_or_else(windows::core::Error::empty)?,
+        keep,
+        mean,
+        place,
+        gather,
+        raise,
+        air,
+        reflect,
+        cells: made(CELL_BYTES)?,
+        points: made(POINT_BYTES)?,
+        stats: made(256)?,
+    })
+}
+
+fn pass() -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        make(&host.device, |bytes| host.uav_buffer(bytes))
+            .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
+            .ok()
+    })
+    .as_ref()
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
@@ -174,90 +525,137 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
-/// Raises what `light` holds to the floor, in `list`, after the program that
-/// wrote it as an image. Whether it recorded anything (the list's bindings
-/// are then ours).
-pub(crate) fn raise(list: &HostList, light: This) -> bool {
-    let (Some(level), Some(host)) = (level(), host()) else {
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the passes read and write, as views in the heap the list has set.
+pub(crate) struct Views {
+    pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) size: [u32; 2],
+    pub(crate) slices: u32,
+}
+
+/// Runs the directional ambient / reflections / air stand-in after the title's
+/// compute program of `role`. Replaces the list's compute root signature & PSO.
+pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+    use std::sync::atomic::Ordering;
+    let Some(pass) = pass() else {
         return false;
     };
-    let Some(light) = crate::resource::host_resource(light) else {
-        return false;
+    let (level, constant) = match set() {
+        Set::Off => return false,
+        Set::Estimate(level) => (level, 0.0f32),
+        Set::Constant(level) => (0.0, level),
     };
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    let Some(pass) = PASS
-        .get_or_init(|| {
-            make(&host.device)
-                .inspect_err(|e| tracing::warn!(error = %e, "no ambient light"))
-                .ok()
-        })
-        .as_ref()
-    else {
-        return false;
-    };
-    // SAFETY: a live resource.
-    let d = unsafe { light.GetDesc() };
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    if d.Format != DXGI_FORMAT_R32_UINT {
-        ONCE.call_once(|| tracing::warn!(format = d.Format.0, "no ambient light: another format"));
+    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
-    ONCE.call_once(|| {
-        tracing::info!(level, width = d.Width, height = d.Height, "ambient light");
-    });
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
-    list.keep(light);
+    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+        return false;
+    }
+    let reflect = if matches!(role, Role::Reflect | Role::Reflected) {
+        let Some(bounds) = reflect_bounds() else {
+            return false;
+        };
+        Some(bounds)
+    } else {
+        None
+    };
+    static SAID: [std::sync::atomic::AtomicBool; 5] = [const { std::sync::atomic::AtomicBool::new(false) }; 5];
+    let slot = match role {
+        Role::Resolve => 0,
+        Role::Radiance => 1,
+        Role::Air => 2,
+        Role::Reflect => 3,
+        Role::Reflected => 4,
+    };
+    if !SAID[slot].swap(true, Ordering::Relaxed) {
+        tracing::info!(?role, size = ?views.size, level, constant, "ambient directional stand-in active");
+    }
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    list.keep(&pass.stats);
+    let [strength, radius] = shade();
+    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let mut words = [0u32; 15];
+    for (to, v) in words.iter_mut().zip(floats) {
+        *to = v.to_bits();
+    }
+    words[6] = views.size[0];
+    words[7] = views.size[1];
+    words[8] = follow(role).to_bits();
+    words[9] = reflect.map_or(4.0f32, |b| b[1]).to_bits();
+    words[10] = reflect.map_or_else(air, |b| b[0]).to_bits();
+    words[11] = 0;
+    words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
+    words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
+    words[14] = (frame_ms(role) / 1000.0).to_bits();
     let l = &list.list;
-    uav_barrier(l);
-    // SAFETY: an open list; a live texture the list keeps, in the
-    // unordered-access state as the program before left it; a view in a slot
-    // no list in flight reads.
+    // SAFETY: an open list with the heap of the views set; resources kept alive by `list`.
     unsafe {
-        let cpu = pass.views.GetCPUDescriptorHandleForHeapStart();
-        let gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
-        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + (slot * pass.step) as usize,
-        };
-        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        host.device
-            .CreateUnorderedAccessView(light, None::<&ID3D12Resource>, Some(&view), at);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
-        let constants = [level, 1.0f32, 0.98, 0.94];
-        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(
-            1,
-            D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: gpu.ptr + u64::from(slot * pass.step),
-            },
-        );
-        l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
+        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.depth);
+        l.SetComputeRootDescriptorTable(2, views.image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        let run = |pso: &ID3D12PipelineState, x, y, z| {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, z);
+            uav_barrier(l);
+        };
+        match role {
+            Role::Radiance => {
+                run(&pass.keep, 8, 9, 1);
+                run(&pass.mean, 1, 1, 1);
+                KEPT.store(true, Ordering::Relaxed);
+            }
+            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Reflect | Role::Reflected => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::Resolve => {
+                if constant == 0.0 {
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                }
+                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+        }
     }
-    uav_barrier(l);
     true
 }
 
 #[cfg(test)]
 mod tests {
-    /// The pass compiles with the system's compiler and the host takes it.
+    use super::*;
+
     #[test]
-    fn ambient_pass_builds() {
-        let Some(host) = crate::host::host() else {
-            return;
-        };
-        super::make(&host.device).expect("the ambient pass");
+    fn settings() {
+        assert_eq!(parse(""), Set::Estimate(0.6));
+        assert_eq!(parse("off"), Set::Off);
+        assert_eq!(parse("0"), Set::Off);
+        assert_eq!(parse("0.8"), Set::Estimate(0.8));
+        assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
+        assert_eq!(parse("constant:nan"), Set::Off);
     }
 
-    /// The program is told by the hash only where the whole name matches.
     #[test]
-    fn the_name_is_told_by_its_hash() {
-        assert!(!super::resolves_light(b"CS_ a container with another program in it"));
-        assert!(!super::resolves_light(&[0u8; 64]));
-        assert_eq!(super::fnv(b""), 0xcbf2_9ce4_8422_2325);
+    fn roles_by_name() {
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
+        assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
+        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        assert_eq!(role(b"CS_TemporalResolve2_Opaque_FrameStatistics_357e0818"), Some(Role::Reflect));
+        assert_eq!(role(b"CS_TemporalResolve1_Alpha_68979fba"), Some(Role::Reflect));
+        assert_eq!(role(b"CS_UpdateHistory_1234abcd"), Some(Role::Reflected));
+        assert_eq!(role(b"CS_TemporalResolve"), None);
+    }
+
+    #[test]
+    fn ambient_pass_builds() {
+        let Some(host) = host() else {
+            return;
+        };
+        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("ambient directional passes");
     }
 }
