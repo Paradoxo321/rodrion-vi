@@ -781,6 +781,7 @@ fn heap_buffer_pass(
                 Box::new(move || {
                     // SAFETY: `host` lives for the entire `heap_buffer_pass` call while `wide_run` joins.
                     let host = unsafe { &*(host_ptr as *const crate::descriptor::host::HostHeap) };
+                    let mut shadow_cache = crate::descriptor::host::HeapShadowCache::new();
                     let mut out = Vec::with_capacity(owned.len());
                     for (index, handle) in owned {
                         let Some(handle) = handle else {
@@ -798,12 +799,13 @@ fn heap_buffer_pass(
                             out.push((index, None));
                             continue;
                         };
-                        let resolved = crate::descriptor::host::buffer_copy(&view).map(|(shadow, address, len)| {
+                        let resolved = crate::descriptor::host::buffer_copy_cached(&view, &mut shadow_cache).map(|(shadow, address, len)| {
                             let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
                             (shadow, address, len, unordered)
                         });
                         out.push((index, Some((rec, entry, resolved))));
                     }
+                    shadow_cache.flush_stats();
                     chunks_out.lock().unwrap_or_else(|e| e.into_inner()).push(out);
                 }) as Box<dyn FnOnce() + Send>
             })
@@ -840,6 +842,7 @@ fn heap_buffer_pass(
         }
         let _ = alive;
     } else {
+        let mut shadow_cache = crate::descriptor::host::HeapShadowCache::new();
         for (n, &index) in slots.iter().enumerate() {
             let Some(handle) = heap.handle(index) else {
                 ranges.forget(index);
@@ -870,7 +873,7 @@ fn heap_buffer_pass(
                 tracing::error!(why, slot = index, "the host device went while buffer views of the heap were made; one of: {last:#?}");
                 crate::host::log_removal_context();
             }
-            let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
+            let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy_cached(&view, &mut shadow_cache) else {
                 ranges.orphan(index, rec, entry);
                 continue;
             };
@@ -886,6 +889,7 @@ fn heap_buffer_pass(
                 ranges.keep(index, key, &shadow, [address, address + len], rec, entry, unordered);
             }
         }
+        shadow_cache.flush_stats();
     }
     let views = ranges.views() as u32;
     let spans = ranges.spans();

@@ -2711,6 +2711,9 @@ struct Line {
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// With `VICTORY_INPLACE_FAST_READY=1`: non-in-place and linear-readback
+    /// ranges still being landed by `relay_land`, kept in `written` until it finishes.
+    in_hand_non_inplace: Vec<(usize, usize)>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -2726,6 +2729,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
+    in_hand_non_inplace: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -2842,6 +2846,88 @@ fn rebuild_written_ranges(
     let mut written = Vec::new();
     join_ranges(&mut written, back_ranges.into_iter().chain(readback_ranges));
     written
+}
+
+/// `VICTORY_INPLACE_FAST_READY=1` (default off): when `WHY_READ` only overlaps
+/// `shadow.in_place()` shader writes (whose bytes land directly in title RAM on
+/// GPU fence completion with zero relay copy-back), release those ranges as soon
+/// as `relay_worker` drains completed flights and wait only on `Host::fence`
+/// instead of waiting for `relay_land` to merge unrelated non-in-place buffers.
+fn inplace_fast_ready() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_FAST_READY").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` instant 0ms hits (fence already completed), `[1]` fence-only waits,
+/// `[2]` microseconds spent in fence-only waits, `[3]` fallbacks to `relay_wait`
+/// (non-in-place or linear-readback overlap).
+static INPLACE_FAST_READY_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn inplace_fast_ready_line(frames: f64) {
+    if !inplace_fast_ready() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [instant, waits, us, fallbacks] =
+        [0, 1, 2, 3].map(|i| INPLACE_FAST_READY_STATS[i].swap(0, Ordering::Relaxed) as f64 / f);
+    if instant + waits + fallbacks > 0.0 {
+        tracing::info!(
+            "in-place fast ready (VICTORY_INPLACE_FAST_READY=1) per frame: {instant:.1} instant (0ms), {waits:.1} fence-only ({:.2} ms), {fallbacks:.1} relay fallbacks",
+            us / 1000.0,
+        );
+    }
+}
+
+/// Given non-in-place/readback written ranges (`non_inplace`, sorted/joined) and
+/// per-flight `(fence, inplace_ranges)` still in `line.line`, returns:
+/// - `None` if `steps` overlap any `non_inplace` range (must wait for `relay_land`),
+/// - `Some(max_fence)` if `steps` only overlap `in_place` ranges (`0` if none overlap).
+fn inplace_only_fence_for_steps(
+    non_inplace: &[(usize, usize)],
+    in_flight_inplace: &[(u64, Vec<(usize, usize)>)],
+    steps: &[Step],
+) -> Option<u64> {
+    if blocked_by_steps(non_inplace, steps, false).is_some() {
+        return None;
+    }
+    let mut need = 0u64;
+    for (fence, ranges) in in_flight_inplace {
+        if !ranges.is_empty() && blocked_by_steps(ranges, steps, false).is_some() {
+            need = need.max(*fence);
+        }
+    }
+    Some(need)
+}
+
+fn inplace_only_fence_for_runs(line: &Line, runs: &[&HostList]) -> Option<u64> {
+    let mut non_inplace_back: Vec<(usize, usize)> = line.in_hand_non_inplace.clone();
+    let mut non_inplace_rb: Vec<(usize, usize)> = Vec::new();
+    let mut in_flight_inplace: Vec<(u64, Vec<(usize, usize)>)> = Vec::new();
+    for item in &line.line {
+        if let Late::Run(flight) = item {
+            let mut ip_ranges: Vec<(usize, usize)> = Vec::new();
+            for (shadow, ranges) in &flight.back {
+                if shadow.in_place() && !shadow.carded() {
+                    ip_ranges.extend(ranges.iter().copied());
+                } else {
+                    non_inplace_back.extend(ranges.iter().copied());
+                }
+            }
+            if !ip_ranges.is_empty() {
+                join_ranges(&mut ip_ranges, std::iter::empty());
+                in_flight_inplace.push((flight.fence, ip_ranges));
+            }
+            non_inplace_rb.extend(linear_readback_ranges(&flight.lists, &flight.order));
+        }
+    }
+    let non_inplace = rebuild_written_ranges(non_inplace_back, non_inplace_rb);
+    let mut need = 0u64;
+    for list in runs {
+        let f = inplace_only_fence_for_steps(&non_inplace, &in_flight_inplace, &list.deferred().copies)?;
+        need = need.max(f);
+    }
+    Some(need)
 }
 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
@@ -3477,11 +3563,41 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                break Ok(items);
+                let early = inplace_fast_ready();
+                let mut non_ip_back = Vec::new();
+                let mut non_ip_rb = Vec::new();
+                for item in &items {
+                    if let Late::Run(flight) = item {
+                        for (shadow, ranges) in &flight.back {
+                            if !shadow.in_place() || shadow.carded() {
+                                non_ip_back.extend(ranges.iter().copied());
+                            }
+                        }
+                        non_ip_rb.extend(linear_readback_ranges(&flight.lists, &flight.order));
+                    }
+                }
+                line.in_hand_non_inplace = rebuild_written_ranges(non_ip_back, non_ip_rb);
+                if early {
+                    let mut rem_back = line.in_hand_non_inplace.clone();
+                    let mut rem_rb = Vec::new();
+                    for item in &line.line {
+                        if let Late::Run(flight) = item {
+                            rem_back.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                            rem_rb.extend(linear_readback_ranges(&flight.lists, &flight.order));
+                        }
+                    }
+                    line.written = rebuild_written_ranges(rem_back, rem_rb);
+                }
+                break Ok((items, early));
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok((items, early)) => {
+                if early {
+                    LINE_LANDED.notify_all();
+                }
+                host.relay_land(items, &mut fetch);
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the host's fence and this thread's event.
@@ -5006,10 +5122,12 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
+                in_hand_non_inplace,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
+            in_hand_non_inplace.clear();
             // What is still in the air, from the flights that are.
             *lists = 0;
             let mut back_ranges = Vec::new();
@@ -5646,9 +5764,53 @@ impl Host {
             };
             if let Some(why) = late_blocked(runs) {
                 if relay_exact() && why == WHY_READ {
-                    // Only until the flights that may write what is read have
-                    // landed: their copy-back's end, not the card's other work.
-                    relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                    let fast_fence = if inplace_fast_ready() {
+                        let line = line();
+                        inplace_only_fence_for_runs(&line, runs)
+                    } else {
+                        None
+                    };
+                    if let Some(need_fence) = fast_fence {
+                        // SAFETY: plain fence completion query; GPU writes to `in_place` memory
+                        // are already physically in title RAM once `need_fence` has completed.
+                        let completed = if need_fence == 0 {
+                            u64::MAX
+                        } else {
+                            unsafe { self.fence.GetCompletedValue() }
+                        };
+                        if completed >= need_fence {
+                            INPLACE_FAST_READY_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+                            let waiting = std::time::Instant::now();
+                            // SAFETY: `self.fence` and `self.event` belong to `self` under `self.submitted`.
+                            unsafe {
+                                match self.fence.SetEventOnCompletion(need_fence, self.event) {
+                                    Ok(()) => {
+                                        working(false);
+                                        WaitForSingleObject(self.event, INFINITE);
+                                        stood(waiting);
+                                        working(true);
+                                    }
+                                    Err(e) => tracing::warn!(error = %e, "in-place fast fence wait failed"),
+                                }
+                            }
+                            let us = waiting.elapsed().as_micros() as u64;
+                            LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+                            LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+                            SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+                            INPLACE_FAST_READY_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            INPLACE_FAST_READY_STATS[2].fetch_add(us, Ordering::Relaxed);
+                        }
+                    } else {
+                        if inplace_fast_ready() {
+                            INPLACE_FAST_READY_STATS[3].fetch_add(1, Ordering::Relaxed);
+                        }
+                        // Only until the flights that may write what is read have
+                        // landed: their copy-back's end, not the card's other work.
+                        relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                    }
                 } else {
                     self.settle(&mut submitted, why);
                 }
@@ -8443,7 +8605,10 @@ impl Meter {
         }
         crate::descriptor::sync_line(frames);
         crate::descriptor::host::heap_buffer_slim_line(frames);
+        crate::descriptor::host::heap_shadow_cache_line(frames);
+        crate::descriptor::host::desc_mirror_copied_line(frames);
         crate::descriptor::host::queue_marks_line(frames);
+        inplace_fast_ready_line(frames);
         crate::watch::fast_stats_line(frames);
         crate::tiled::fast_sync_line(frames);
         {
@@ -9971,5 +10136,34 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         );
         assert!(p_big.is_empty());
         assert_eq!(d_big[0].3, OffloadDeclineReason::TooLarge);
+    }
+
+    #[test]
+    fn inplace_fast_ready_selects_max_inplace_fence_or_falls_back_on_non_inplace() {
+        use super::{Step, inplace_fast_ready, inplace_only_fence_for_steps};
+        assert!(!inplace_fast_ready());
+
+        let ip_a = 0x1735_afe0usize;
+        let ip_b = 0x1853_afe0usize;
+        let non_ip = 0x9_8be5_c430usize;
+        let len = 20480usize;
+
+        let non_inplace = vec![(non_ip, non_ip + len)];
+        let in_flight_inplace = vec![
+            (100u64, vec![(ip_a, ip_a + len)]),
+            (142u64, vec![(ip_b, ip_b + len)]),
+        ];
+
+        // 1. Copy reading flight 142's in-place write -> needs fence 142 (ignores unrelated non-inplace).
+        let steps_ip = [Step::Copy(0xa_0000_0000, ip_b, len)];
+        assert_eq!(inplace_only_fence_for_steps(&non_inplace, &in_flight_inplace, &steps_ip), Some(142));
+
+        // 2. Copy reading unrelated address -> needs fence 0 (instant pass).
+        let steps_none = [Step::Copy(0xa_0000_0000, 0x5000_0000, 256)];
+        assert_eq!(inplace_only_fence_for_steps(&non_inplace, &in_flight_inplace, &steps_none), Some(0));
+
+        // 3. Copy touching non-in-place range -> returns None to fall back to `relay_wait`.
+        let steps_non_ip = [Step::Copy(0xa_0000_0000, non_ip + 64, 128)];
+        assert_eq!(inplace_only_fence_for_steps(&non_inplace, &in_flight_inplace, &steps_non_ip), None);
     }
 }

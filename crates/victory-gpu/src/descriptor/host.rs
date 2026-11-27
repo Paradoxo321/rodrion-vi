@@ -2336,7 +2336,51 @@ impl HostHeap {
         self.mirror_inner(index, handle, true, true)
     }
 
+    /// Mirrors slot `index` from already-copied descriptor bytes (`record`) when
+    /// `VICTORY_DESC_MIRROR_COPIED=1`, returning immediately without `view_at`/clone
+    /// or shard lock whenever `made_now[index]` already matches `[tag, i, gen]`.
+    pub(crate) fn mirror_synced(&self, index: u32, handle: u64, record: &[u8]) {
+        let Some(words) = parse_record_words(record) else {
+            self.mirror(index, handle, false);
+            return;
+        };
+        if index >= self.count {
+            let _ = self.mirror_inner_words(index, handle, words, false, false);
+            return;
+        }
+        let [tag, i, generation] = words;
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if tag == VIEW_TAG
+            && key != 0
+            && self
+                .made_now
+                .get(index as usize)
+                .is_some_and(|n| n.load(std::sync::atomic::Ordering::Acquire) == key)
+        {
+            DESC_MIRROR_COPIED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        DESC_MIRROR_COPIED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.mirror_inner_words(index, handle, words, false, false);
+    }
+
     fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, from_heap_pass: bool) -> Option<View> {
+        if index >= self.count {
+            return self.mirror_inner_words(index, handle, [0; 3], for_draw, from_heap_pass);
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        self.mirror_inner_words(index, handle, words, for_draw, from_heap_pass)
+    }
+
+    fn mirror_inner_words(
+        &self,
+        index: u32,
+        handle: u64,
+        [tag, i, generation]: [u32; 3],
+        for_draw: bool,
+        from_heap_pass: bool,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -2351,8 +2395,6 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         if tag == VIEW_TAG
@@ -2740,6 +2782,161 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         return Some((shadow, address, len));
     }
     crate::shadow::find(address, len).map(|shadow| (shadow, address, len))
+}
+
+/// `VICTORY_HEAP_SHADOW_CACHE=1` (default off): per-worker 8-entry `(base, width)`
+/// shadow cache inside `heap_buffer_pass`, skipping repeated `shadow::find` lookups
+/// when many bindless buffer slots view offsets of the same large buffer.
+pub(crate) fn heap_shadow_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SHADOW_CACHE").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` cache hits, `[1]` cache misses in [`HeapShadowCache`].
+pub(crate) static HEAP_SHADOW_CACHE_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Telemetry line for `VICTORY_HEAP_SHADOW_CACHE=1`.
+pub(crate) fn heap_shadow_cache_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !heap_shadow_cache() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [hits, misses] = [0, 1].map(|i| HEAP_SHADOW_CACHE_STATS[i].swap(0, Relaxed) as f64 / f);
+    if hits + misses > 0.0 {
+        let pct = hits * 100.0 / (hits + misses);
+        tracing::info!(
+            "heap shadow cache (VICTORY_HEAP_SHADOW_CACHE=1) per frame: {hits:.0} hits, {misses:.0} misses ({pct:.1}% hit rate)"
+        );
+    }
+}
+
+/// Small 8-entry ring cache mapping `(base, width)` buffer extents to their resolved
+/// `(offset_of_base, Shadow)` for one worker during a single `heap_buffer_pass`.
+pub(crate) struct HeapShadowCache<S = std::sync::Arc<crate::shadow::Shadow>> {
+    entries: [(u64, u64, u64, Option<S>); 8],
+    next: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl<S: Clone> HeapShadowCache<S> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| (0, 0, 0, None)),
+            next: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub(crate) fn get_or_find(
+        &mut self,
+        base: u64,
+        width: u64,
+        mut find: impl FnMut(u64, u64) -> Option<(u64, S)>,
+    ) -> Option<(u64, S)> {
+        for (eb, ew, off, shadow) in &self.entries {
+            if *eb == base && *ew == width && let Some(s) = shadow {
+                self.hits += 1;
+                return Some((*off, s.clone()));
+            }
+        }
+        self.misses += 1;
+        let found = find(base, width)?;
+        self.entries[self.next] = (base, width, found.0, Some(found.1.clone()));
+        self.next = (self.next + 1) & 7;
+        Some(found)
+    }
+
+    pub(crate) fn flush_stats(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.hits > 0 {
+            HEAP_SHADOW_CACHE_STATS[0].fetch_add(std::mem::take(&mut self.hits), Relaxed);
+        }
+        if self.misses > 0 {
+            HEAP_SHADOW_CACHE_STATS[1].fetch_add(std::mem::take(&mut self.misses), Relaxed);
+        }
+    }
+}
+
+/// [`buffer_copy`] accelerated with a per-worker [`HeapShadowCache`] when
+/// `VICTORY_HEAP_SHADOW_CACHE=1`.
+pub(crate) fn buffer_copy_cached(
+    view: &View,
+    cache: &mut HeapShadowCache,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if !heap_shadow_cache() {
+        return buffer_copy(view);
+    }
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let slim = heap_buffer_slim();
+    if slim {
+        HEAP_BUFFER_SLIM_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (resolved, saved_dup) = resolve_buffer_copy_slim(
+        address,
+        len,
+        buffer_extent(view),
+        buffer_fields(view),
+        view_extent(),
+        |base, width| {
+            cache.get_or_find(base, width, |b, w| {
+                let s = crate::shadow::find(b, w)?;
+                Some((s.offset(b), s))
+            })
+        },
+        own_bytes,
+        crate::shadow::exact,
+    );
+    if slim && saved_dup {
+        HEAP_BUFFER_SLIM_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    resolved.or_else(|| crate::shadow::find(address, len).map(|shadow| (shadow, address, len)))
+}
+
+/// `VICTORY_DESC_MIRROR_COPIED=1` (default off): in `sync_heaps`, pass the
+/// already-copied descriptor bytes to [`HostHeap::mirror_synced`] (avoiding a
+/// second read from title RAM) and return immediately without `view_at`/clone
+/// or shard lock when `made_now[index]` already matches `[tag, i, gen]`.
+pub(crate) fn desc_mirror_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_MIRROR_COPIED").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` fast-exited (already mirrored in `made_now`), `[1]` mirrored from copied record bytes.
+pub(crate) static DESC_MIRROR_COPIED_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Telemetry line for `VICTORY_DESC_MIRROR_COPIED=1`.
+pub(crate) fn desc_mirror_copied_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !desc_mirror_copied() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [fast, full] = [0, 1].map(|i| DESC_MIRROR_COPIED_STATS[i].swap(0, Relaxed) as f64 / f);
+    if fast + full > 0.0 {
+        tracing::info!(
+            "desc mirror copied (VICTORY_DESC_MIRROR_COPIED=1) per frame: {fast:.0} fast-skipped (made_now hit), {full:.0} mirrored from copied bytes"
+        );
+    }
+}
+
+#[inline]
+fn parse_record_words(record: &[u8]) -> Option<[u32; 3]> {
+    if record.len() < 12 {
+        return None;
+    }
+    Some([
+        u32::from_le_bytes([record[0], record[1], record[2], record[3]]),
+        u32::from_le_bytes([record[4], record[5], record[6], record[7]]),
+        u32::from_le_bytes([record[8], record[9], record[10], record[11]]),
+    ])
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4512,5 +4709,49 @@ mod phase3_slim_and_queue_marks_tests {
         assert!(q.take_out(9));
         assert!(!q.take_out(9));
         assert_eq!(marks.get(9), Some(0));
+    }
+
+    #[test]
+    fn heap_shadow_cache_hits_evicts_and_defaults_off() {
+        use super::{HeapShadowCache, desc_mirror_copied, heap_shadow_cache, parse_record_words};
+        assert!(!heap_shadow_cache());
+        assert!(!desc_mirror_copied());
+
+        let mut cache = HeapShadowCache::<u32>::new();
+        let mut misses = 0u32;
+        for iter in 0..3u32 {
+            for idx in 0..6u64 {
+                let base = 0x1000_0000 + idx * 0x10_0000;
+                let got = cache.get_or_find(base, 0x1000, |b, _| {
+                    misses += 1;
+                    Some((b + 16, misses))
+                });
+                assert_eq!(got, Some((base + 16, (idx + 1) as u32)));
+            }
+            let _ = iter;
+        }
+        assert_eq!(misses, 6, "6 working-set entries must hit 100% after initial warmup");
+
+        // Evict oldest after inserting 8 more entries.
+        for idx in 10..18u64 {
+            cache.get_or_find(0x2000_0000 + idx * 0x1000, 0x1000, |b, _| {
+                misses += 1;
+                Some((b, misses))
+            });
+        }
+        let prev_misses = misses;
+        cache.get_or_find(0x1000_0000, 0x1000, |b, _| {
+            misses += 1;
+            Some((b, misses))
+        });
+        assert_eq!(misses, prev_misses + 1, "8-entry ring must evict entries from earlier set");
+
+        // `parse_record_words` extracts [tag, index, generation] from 32B descriptor records.
+        let mut rec = [0u8; 32];
+        rec[0..4].copy_from_slice(&0x5649_4557u32.to_le_bytes());
+        rec[4..8].copy_from_slice(&42u32.to_le_bytes());
+        rec[8..12].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(parse_record_words(&rec), Some([0x5649_4557, 42, 7]));
+        assert_eq!(parse_record_words(&rec[..8]), None);
     }
 }

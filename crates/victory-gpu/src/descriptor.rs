@@ -304,7 +304,11 @@ pub(crate) fn sync_heaps() {
                             }
                             if inline_mirror {
                                 // Fused scan+mirror in one pass (avoids second wide_run barrier & Vec alloc).
-                                host.mirror(index as u32, handle, false);
+                                if host::desc_mirror_copied() {
+                                    host.mirror_synced(index as u32, handle, record);
+                                } else {
+                                    host.mirror(index as u32, handle, false);
+                                }
                                 m_inline += 1;
                             } else {
                                 batch.push((index as u32, handle));
