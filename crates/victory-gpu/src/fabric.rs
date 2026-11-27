@@ -186,6 +186,26 @@ impl PageDirectory {
             };
         }
     }
+    fn clear_range(&self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let first_page = start >> PAGE_SHIFT;
+        let last_page = start.saturating_add(len).saturating_sub(1) >> PAGE_SHIFT;
+        for page in first_page..=last_page {
+            let l1 = (page as usize) >> L2_BITS;
+            if l1 >= L1_LEN {
+                break;
+            }
+            let ptr = self.l1[l1].load(Ordering::Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            let l2 = (page as usize) & L2_MASK;
+            // SAFETY: `ptr` is valid for process lifetime.
+            unsafe { (*ptr).entries[l2].store(0, Ordering::Release) };
+        }
+    }
 }
 
 struct Registered {
@@ -246,6 +266,16 @@ pub(crate) fn unregister_shadow(start: u64, len: u64, id: u32) {
         *slot = None;
         FREE_IDS.lock().unwrap_or_else(|e| e.into_inner()).push(id);
     }
+}
+
+/// Immediately clears any zero-copy `PageDirectory` mapping covering
+/// `[start, start + len)` so a newly created non-zero-copy `Shadow` (`card`,
+/// `tiled`, or regular host copy) never gets shadowed by a stale RAM window.
+pub(crate) fn evict_range(start: u64, len: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    dir().clear_range(start, len);
 }
 
 /// 100% lock-free O(1) membership test (~1.5 ns, zero `RwLock`, zero `Arc::clone`):
@@ -512,5 +542,17 @@ mod tests {
         assert!(!check(a, 3 * PAGE_SIZE as u64)); // Middle gap page is 0
         pd.map_range(a + 2 * PAGE_SIZE as u64, PAGE_SIZE as u64, 9);
         assert!(!check(a, 4 * PAGE_SIZE as u64)); // Different id (9/8 vs 7)
+    }
+
+    #[test]
+    fn page_directory_evict_range_clears_only_overlapping_pages() {
+        let pd = PageDirectory::new();
+        let base = 0x3000_0000u64;
+        pd.map_range(base, 4 * PAGE_SIZE as u64, 15);
+        pd.clear_range(base + PAGE_SIZE as u64, 2 * PAGE_SIZE as u64);
+        assert_eq!(pd.get(base), 15);
+        assert_eq!(pd.get(base + PAGE_SIZE as u64), 0);
+        assert_eq!(pd.get(base + 2 * PAGE_SIZE as u64), 0);
+        assert_eq!(pd.get(base + 3 * PAGE_SIZE as u64), 15);
     }
 }

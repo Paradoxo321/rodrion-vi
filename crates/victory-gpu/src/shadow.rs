@@ -3056,12 +3056,36 @@ impl Shadow {
     }
 
     /// Registers an `in_place` shadow in Motor 3's O(1) radix `PageDirectory`.
+    /// A loose window is never registered over a range that a non-zero-copy
+    /// title buffer copy (VRAM `card`, `tiled`, or host copy) also covers, so
+    /// `fabric::find` can never shadow GPU-written bytes with stale RAM.
     fn register_in_fabric(shadow: &Arc<Shadow>) {
-        if crate::fabric::on() && shadow.place.is_some() {
-            let id = crate::fabric::register_shadow(shadow.start, shadow.len, shadow);
-            if id != 0 {
-                shadow.fabric_id.store(id, Ordering::Relaxed);
+        if !crate::fabric::on() || shadow.place.is_none() {
+            return;
+        }
+        if shadow.window {
+            // `loose()` can run while this thread holds the `BUFFERS` write
+            // lock (`fold_buffers` path in `lookup`): never block here. If the
+            // lock is busy, skip the O(1) registration (lookups fall back to
+            // the regular maps, which stay correct).
+            let (start, end) = (shadow.start, shadow.start + shadow.len);
+            let map = match BUFFERS.try_read() {
+                Ok(map) => map,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            let overlaps = map.iter().any(|(&(b_start, _), e)| {
+                b_start < end
+                    && e.end > start
+                    && e.shadow.as_ref().is_some_and(|s| !s.is_zero_copy())
+            });
+            if overlaps {
+                return;
             }
+        }
+        let id = crate::fabric::register_shadow(shadow.start, shadow.len, shadow);
+        if id != 0 {
+            shadow.fabric_id.store(id, Ordering::Relaxed);
         }
     }
 
@@ -4861,6 +4885,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, key.0, len);
                     shadow.tiled = Some(backing);
                     let shadow = Arc::new(shadow);
+                    crate::fabric::evict_range(key.0, len);
                     entry.shadow = Some(shadow);
                     return entry.shadow.clone();
                 }
@@ -4890,6 +4915,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if shadow.card.is_some() {
             push_carded(&shadow);
         }
+        crate::fabric::evict_range(key.0, len);
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
@@ -5292,6 +5318,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 shadow.tiled = Some(backing);
                 let shadow = Arc::new(shadow);
                 note(&shadow);
+                crate::fabric::evict_range(start, len);
                 map.insert((start, len), shadow.clone());
                 return Some(shadow);
             }
@@ -5315,6 +5342,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         push_carded(&shadow);
     }
     note(&shadow);
+    crate::fabric::evict_range(start, len);
     map.insert((start, len), shadow.clone());
     Some(shadow)
 }
@@ -5376,6 +5404,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    crate::fabric::evict_range(address, len);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     Some(shadow)

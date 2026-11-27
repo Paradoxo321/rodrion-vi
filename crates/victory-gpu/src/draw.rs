@@ -864,6 +864,7 @@ fn heap_buffer_pass(
                 }
                 if crate::fabric::on() && shadow.is_zero_copy() {
                     crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
+                    host.clear_buffer_bit(index);
                     ranges.forget(index);
                     continue;
                 }
@@ -937,6 +938,7 @@ fn heap_buffer_pass(
             let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
             if crate::fabric::on() && shadow.is_zero_copy() {
                 crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
+                host.clear_buffer_bit(index);
                 ranges.forget(index);
                 continue;
             }

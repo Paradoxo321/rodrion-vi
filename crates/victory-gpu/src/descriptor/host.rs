@@ -1800,6 +1800,19 @@ impl HostHeap {
         out
     }
 
+    /// Lock-free removal of `index` from `self.buffers` once `heap_buffer_pass`
+    /// confirms the slot points to a zero-copy `MemoryFabric`/`in_place` buffer.
+    #[inline]
+    pub(crate) fn clear_buffer_bit(&self, index: u32) {
+        let word = (index as usize) >> 6;
+        let mask = 1u64 << (index & 63);
+        if let Some(slot_word) = self.buffers.get(word) {
+            if slot_word.load(std::sync::atomic::Ordering::Relaxed) & mask != 0 {
+                slot_word.fetch_and(!mask, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     /// The title slots whose buffer view was written, or went, since the
     /// last call (lock-free atomic drain, in ascending order).
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {

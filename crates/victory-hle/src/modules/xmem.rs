@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once};
@@ -1579,6 +1579,7 @@ fn port_on() -> bool {
 }
 
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static LOW_SECTIONS: LazyLock<Mutex<HashMap<usize, Arc<Section>>>> = LazyLock::new(Default::default);
 static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
@@ -1599,6 +1600,83 @@ fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
             .iter()
             .all(|p| physical.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
     {
+        if pool_commit_chunk_pages().is_some() {
+            let low_section = {
+                let mut map = LOW_SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&first) {
+                    Some(existing.clone())
+                } else {
+                    // SAFETY: plain committed section for the entire 32-bit Port 1 heap.
+                    let h = unsafe {
+                        CreateFileMappingW(
+                            INVALID_HANDLE_VALUE,
+                            std::ptr::null(),
+                            PAGE_READWRITE | SEC_COMMIT,
+                            (bytes as u64 >> 32) as u32,
+                            bytes as u32,
+                            std::ptr::null(),
+                        )
+                    };
+                    if h.is_null() {
+                        None
+                    } else {
+                        victory_gpu::title_memory_section(h as usize, bytes as u64, true);
+                        let created = Arc::new(Section::new(h, true, bytes));
+                        map.insert(first, created.clone());
+                        Some(created)
+                    }
+                }
+            };
+            if let Some(low_section) = low_section {
+                let mut used_offsets: HashSet<usize> = physical
+                    .pages
+                    .values()
+                    .filter(|s| Arc::ptr_eq(&s.section, &low_section))
+                    .map(|s| s.index)
+                    .collect();
+                let mut moved = 0u64;
+                for (i, number) in pages.iter().enumerate() {
+                    let want = (base - first) / PAGE + i;
+                    if used_offsets.contains(&want) {
+                        continue;
+                    }
+                    let Some((src_ptr, have)) = physical
+                        .pages
+                        .get(number)
+                        .map(|s| (Arc::as_ptr(&s.section) as usize, s.index))
+                    else {
+                        continue;
+                    };
+                    if physical.shown.contains_key(&(src_ptr, have))
+                        || physical.private_at.contains_key(&(src_ptr, have))
+                        || physical.in_section.contains(&(src_ptr, have))
+                    {
+                        ARRANGED[1].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if let Some(slice) = physical.pages.get_mut(number) {
+                        slice.section = low_section.clone();
+                        slice.index = want;
+                        used_offsets.insert(want);
+                        moved += 1;
+                    }
+                }
+                if moved > 0 {
+                    static REHOMED_LOG: AtomicU64 = AtomicU64::new(0);
+                    ARRANGED[0].fetch_add(moved, Ordering::Relaxed);
+                    if REHOMED_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::info!(
+                            at = format_args!("{base:#x}"),
+                            pages = pages.len(),
+                            moved,
+                            reservation = bytes,
+                            "renderer port 1: 32-bit graphics pages re-homed into dedicated contiguous section (VICTORY_POOL_COMMIT=1)"
+                        );
+                    }
+                }
+                return;
+            }
+        }
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
             tracing::warn!(

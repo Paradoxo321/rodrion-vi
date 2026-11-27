@@ -102,10 +102,10 @@ if (-not $Safe) {
     $env:VICTORY_BIND_CACHE = "1"
     $env:VICTORY_DECLARE_ONCE = "1"
     $env:VICTORY_GPU_CBV = "1"
-    # Rodrion-VI v2.1.0: Espelho Fisico Real via Chunks 8 MiB committed (-3 GB RAM pinada vs 64 MiB!)
-    # Mantem VICTORY_SECTION_VIEWS=0 para NAO mapear 6.1 GiB de uma vez (so abre chunks de 8 MiB ativos!).
+    # Rodrion-VI v2.2.0: Espelho Fisico Real via Chunks 4 MiB committed (corta RAM pinada pela metade)
+    # + Port 1 dedicado para os 174 MB do ring buffer (restaura 15k+ in-place CBVs no Port 5!)
     $env:VICTORY_POOL_COMMIT = if ($NoUnifiedMemory) { "0" } else { "1" }
-    $env:VICTORY_POOL_COMMIT_MB = "8"
+    $env:VICTORY_POOL_COMMIT_MB = "4"
     $env:VICTORY_UMA_POOL = "0"
     if ($NoUnifiedMemory) {
         $env:VICTORY_TILED_POOL = "0"
@@ -291,7 +291,7 @@ if ($CpuGpuBoost -and -not $Safe) {
     $env:VICTORY_UNDER_FUSED                = "1"
     $env:VICTORY_METER_THREAD               = "1"
     $env:VICTORY_SKIP_WC_BACK               = "1"
-    $env:VICTORY_SKIP_WC_MIN_KB             = "64"
+    $env:VICTORY_SKIP_WC_MIN_KB             = "1024"
     $env:VICTORY_MERGE_AVX2                 = "1"
     $env:VICTORY_PROCESS_PRIO               = "1"
     $env:VICTORY_PORT_CBV                   = "1"
@@ -316,7 +316,7 @@ $env:VICTORY_TEXTURE_SHORT = "1"
 $env:VICTORY_TEXTURE_SHORT_PERCENT = "97"
 $env:VICTORY_TEXTURE_SHORT_SIDE = if ($HighGraphics) { "256" } elseif ($LiteGraphics) { "128" } else { "256" }
 $env:VICTORY_TEXTURE_ROOM_PERCENT = if ($HighGraphics) { "94" } else { "93" }
-$env:VICTORY_TEXTURE_HASH_EVERY = if ($CpuGpuBoost -and -not $Safe) { "64" } else { "32" }
+$env:VICTORY_TEXTURE_HASH_EVERY = "32"
 $env:VICTORY_VRAM_IDLE_MS = if ($HighGraphics) { "15000" } else { "12000" }
 $env:VICTORY_BAKE_SOURCES_FIRST = "1"
 $env:VICTORY_BAKE_ROOM_PERCENT = "96"
@@ -372,7 +372,7 @@ $ModeDesc = if ($SeriesX) {
 } else {
     "Series S + AMD FSR 2.4 ($ResTag)"
 }
-Write-Host "Iniciando GTA VI RODRION-VI v2.1.0 ZERO-COPY [$ModeDesc | PhysicalMirror=8MB | AsyncInlineMirror | ZeroCopy<=2MB | VegFix]" -ForegroundColor Cyan
+Write-Host "Iniciando GTA VI RODRION-VI v2.2.0 ZERO-COPY [$ModeDesc | Port1+Port5 Fixed | 4MB Mirror | Zero Split-Brain | Hair/Water/Light Fix]" -ForegroundColor Cyan
 Write-Host "Cache: $CacheStatus | Log: $LogFile" -ForegroundColor Green
 $ErrorActionPreference = "Continue"
 try {
