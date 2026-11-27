@@ -728,15 +728,18 @@ namespace VictoryLauncher
 
         private readonly List<BuildEntry> _m1Builds = new List<BuildEntry>();
         private readonly List<BuildEntry> _m2Builds = new List<BuildEntry>();
+        private readonly List<BuildEntry> _m3Builds = new List<BuildEntry>();
         private readonly List<PresetEntry> _m1Presets = new List<PresetEntry>();
         private readonly List<PresetEntry> _m2Presets = new List<PresetEntry>();
         private readonly List<KeyBindingItem> _keymap = new List<KeyBindingItem>();
 
-        private int _engine = 2; // 1 = Motor 1 (KLBF Lab 39), 2 = Motor 2 (BigCheese-AMD)
+        private int _engine = 3; // 1 = Motor 1 (KLBF Lab 39), 2 = Motor 2 (BigCheese-AMD), 3 = Motor 3 (Zero-Copy)
         private int _selectedBuildM1 = 0;
         private int _selectedBuildM2 = 0;
+        private int _selectedBuildM3 = 0;
         private int _selectedPresetM1 = 0;
         private int _selectedPresetM2 = 0;
+        private int _selectedPresetM3 = 0;
 
         // Floating clickable version dropdown state
         private bool _verDropdownOpen = false;
@@ -774,7 +777,7 @@ namespace VictoryLauncher
         private float _scale = 1f;
 
         private Rectangle _langPtRect, _langEnRect;
-        private Rectangle _eng1Rect, _eng2Rect;
+        private Rectangle _eng1Rect, _eng2Rect, _eng3Rect;
         private Rectangle[] _presetRects = new Rectangle[0];
         private Rectangle _optCardRect;
         private Rectangle _chkUnified, _chkBoost, _chkLite, _chkHud, _chkDiscord, _btnDiscordCfg, _chkClose, _chkFrameGen;
@@ -789,17 +792,17 @@ namespace VictoryLauncher
 
         private int S(int v) { return (int)Math.Round(v * _scale); }
 
-        private List<BuildEntry> ActiveBuilds { get { return _engine == 1 ? _m1Builds : _m2Builds; } }
-        private List<PresetEntry> ActivePresets { get { return _engine == 1 ? _m1Presets : _m2Presets; } }
+        private List<BuildEntry> ActiveBuilds { get { return _engine == 1 ? _m1Builds : (_engine == 3 ? _m3Builds : _m2Builds); } }
+        private List<PresetEntry> ActivePresets { get { return (_engine == 1 || _engine == 3) ? _m1Presets : _m2Presets; } }
         private int SelectedBuild
         {
-            get { return _engine == 1 ? _selectedBuildM1 : _selectedBuildM2; }
-            set { if (_engine == 1) _selectedBuildM1 = value; else _selectedBuildM2 = value; }
+            get { return _engine == 1 ? _selectedBuildM1 : (_engine == 3 ? _selectedBuildM3 : _selectedBuildM2); }
+            set { if (_engine == 1) _selectedBuildM1 = value; else if (_engine == 3) _selectedBuildM3 = value; else _selectedBuildM2 = value; }
         }
         private int SelectedPreset
         {
-            get { return _engine == 1 ? _selectedPresetM1 : _selectedPresetM2; }
-            set { if (_engine == 1) _selectedPresetM1 = value; else _selectedPresetM2 = value; }
+            get { return _engine == 1 ? _selectedPresetM1 : (_engine == 3 ? _selectedPresetM3 : _selectedPresetM2); }
+            set { if (_engine == 1) _selectedPresetM1 = value; else if (_engine == 3) _selectedPresetM3 = value; else _selectedPresetM2 = value; }
         }
 
         public LauncherForm()
@@ -827,8 +830,10 @@ namespace VictoryLauncher
             // Clamp selections safely
             if (_selectedBuildM1 < 0 || _selectedBuildM1 >= _m1Builds.Count) _selectedBuildM1 = 0;
             if (_selectedBuildM2 < 0 || _selectedBuildM2 >= _m2Builds.Count) _selectedBuildM2 = 0;
+            if (_selectedBuildM3 < 0 || _selectedBuildM3 >= _m3Builds.Count) _selectedBuildM3 = 0;
             if (_selectedPresetM1 < 0 || _selectedPresetM1 >= _m1Presets.Count) _selectedPresetM1 = 0;
             if (_selectedPresetM2 < 0 || _selectedPresetM2 >= _m2Presets.Count) _selectedPresetM2 = 0;
+            if (_selectedPresetM3 < 0 || _selectedPresetM3 >= _m1Presets.Count) _selectedPresetM3 = 0;
 
             ClientSize = new Size(S(604), S(679));
             ComputeLayout();
@@ -844,22 +849,54 @@ namespace VictoryLauncher
 
         private void DiscoverBuilds()
         {
-            _m1Builds.Clear();
+            _m3Builds.Clear();
             string liveM3 = Path.Combine(Motor3Dir, "target", "release", "victory.exe");
             if (File.Exists(liveM3) && File.Exists(Motor3Ps1))
             {
                 string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
-                _m1Builds.Add(new BuildEntry
+                _m3Builds.Add(new BuildEntry
                 {
-                    Name = "Motor 3 (v1.0.0) Zero-Copy",
-                    Meta = "MemoryFabric O(1) Radix + 64MB Slabs + Detile 128MB • " + dt,
-                    Badge = "MOTOR 3",
+                    Name = "Atual (v1.0.0)",
+                    Meta = "Zero-Copy MemoryFabric O(1) Radix + 64MB Slabs + Detile 128MB • " + dt,
+                    Badge = "LIVE",
                     ScriptPath = Motor3Ps1,
                     ExePath = liveM3,
                     IsLegacyGLeaf = false,
                     Available = true
                 });
             }
+            if (Directory.Exists(BackupsDir))
+            {
+                string[] m3dirs = Directory.GetDirectories(BackupsDir, "motor3-v*");
+                Array.Sort(m3dirs, CompareVersionDirsDesc);
+                foreach (string dir in m3dirs)
+                {
+                    string exe = Path.Combine(dir, "victory.exe");
+                    if (!File.Exists(exe)) continue;
+                    string folder = Path.GetFileName(dir);
+                    string ver = folder.StartsWith("motor3-", StringComparison.OrdinalIgnoreCase)
+                        ? folder.Substring("motor3-".Length)
+                        : folder;
+                    string dt = File.GetLastWriteTime(exe).ToString("dd/MM HH:mm");
+                    string meta = ReadCommitMeta(Path.Combine(dir, "VERSION.txt"));
+                    if (string.IsNullOrEmpty(meta)) meta = "Backup • " + dt;
+                    else meta = meta + " • " + dt;
+                    _m3Builds.Add(new BuildEntry
+                    {
+                        Name = "Motor 3 " + ver,
+                        Meta = meta,
+                        Badge = "BACKUP",
+                        ScriptPath = Motor3Ps1,
+                        ExePath = exe,
+                        IsLegacyGLeaf = false,
+                        Available = File.Exists(Motor3Ps1)
+                    });
+                }
+            }
+            if (_m3Builds.Count == 0)
+                _m3Builds.Add(new BuildEntry { Name = "N/A", Meta = "missing", Badge = "", ScriptPath = Motor3Ps1, ExePath = "", Available = false });
+
+            _m1Builds.Clear();
             string liveM1 = Path.Combine(RepoDir, "target", "release", "victory.exe");
             if (File.Exists(liveM1))
             {
@@ -1086,7 +1123,7 @@ namespace VictoryLauncher
                     string k = raw.Substring(0, eq).Trim();
                     string v = raw.Substring(eq + 1).Trim();
                     if (k == "lang") L10n.IsEn = string.Equals(v, "en", StringComparison.OrdinalIgnoreCase);
-                    else if (k == "engine") _engine = (v == "2") ? 2 : 1;
+                    else if (k == "engine") _engine = (v == "3") ? 3 : ((v == "2") ? 2 : 1);
                     else if (k == "preset")
                     {
                         int idx;
@@ -1097,6 +1134,11 @@ namespace VictoryLauncher
                         int idx;
                         if (int.TryParse(v, out idx) && idx >= 0 && idx < _m2Presets.Count) _selectedPresetM2 = idx;
                     }
+                    else if (k == "preset_m3")
+                    {
+                        int idx;
+                        if (int.TryParse(v, out idx) && idx >= 0 && idx < _m1Presets.Count) _selectedPresetM3 = idx;
+                    }
                     else if (k == "build_version")
                     {
                         for (int i = 0; i < _m1Builds.Count; i++)
@@ -1106,6 +1148,11 @@ namespace VictoryLauncher
                     {
                         for (int i = 0; i < _m2Builds.Count; i++)
                             if (string.Equals(_m2Builds[i].Name, v, StringComparison.OrdinalIgnoreCase)) { _selectedBuildM2 = i; break; }
+                    }
+                    else if (k == "build_version_m3")
+                    {
+                        for (int i = 0; i < _m3Builds.Count; i++)
+                            if (string.Equals(_m3Builds[i].Name, v, StringComparison.OrdinalIgnoreCase)) { _selectedBuildM3 = i; break; }
                     }
                     else if (k == "hud") _enableHud = (v == "1");
                     else if (k == "close_on_launch") _closeOnLaunch = (v == "1");
@@ -1139,14 +1186,17 @@ namespace VictoryLauncher
                 Directory.CreateDirectory(DataDir);
                 string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual (v2.6.0)";
                 string buildNameM2 = (_selectedBuildM2 >= 0 && _selectedBuildM2 < _m2Builds.Count) ? _m2Builds[_selectedBuildM2].Name : "BigCheese-AMD v2.0";
+                string buildNameM3 = (_selectedBuildM3 >= 0 && _selectedBuildM3 < _m3Builds.Count) ? _m3Builds[_selectedBuildM3].Name : "Atual (v1.0.0)";
                 File.WriteAllLines(ConfigPath, new[]
                 {
                     "lang=" + (L10n.IsEn ? "en" : "pt"),
                     "engine=" + _engine,
                     "preset=" + _selectedPresetM1,
                     "preset_m2=" + _selectedPresetM2,
+                    "preset_m3=" + _selectedPresetM3,
                     "build_version=" + buildName,
                     "build_version_m2=" + buildNameM2,
+                    "build_version_m3=" + buildNameM3,
                     "hud=" + (_enableHud ? "1" : "0"),
                     "close_on_launch=" + (_closeOnLaunch ? "1" : "0"),
                     "unified_memory=" + (_unifiedMemory ? "1" : "0"),
@@ -1182,12 +1232,13 @@ namespace VictoryLauncher
             _langEnRect = new Rectangle(ClientSize.Width - pad - flagBtnW, S(16), flagBtnW, flagBtnH);
             _langPtRect = new Rectangle(_langEnRect.X - S(6) - flagBtnW, S(16), flagBtnW, flagBtnH);
 
-            // Engine 1 / Engine 2 elevated cards
+            // Engine 1 / Engine 2 / Engine 3 elevated cards
             int engY = S(84);
-            int engGap = S(10);
-            int engW = (w - engGap) / 2;
+            int engGap = S(8);
+            int engW = (w - engGap * 2) / 3;
             _eng1Rect = new Rectangle(pad, engY, engW, S(46));
             _eng2Rect = new Rectangle(pad + engW + engGap, engY, engW, S(46));
+            _eng3Rect = new Rectangle(pad + (engW + engGap) * 2, engY, w - (engW + engGap) * 2, S(46));
 
             // Clickable Version Selector Bar (opens floating dropdown)
             int verY = engY + S(64);
@@ -1266,7 +1317,7 @@ namespace VictoryLauncher
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-            Color engAccent = (_engine == 1) ? UiTheme.Cyan : UiTheme.Pink;
+            Color engAccent = (_engine == 3) ? UiTheme.Green : ((_engine == 1) ? UiTheme.Cyan : UiTheme.Pink);
 
             // Vice-City midnight glass header backdrop
             Rectangle hdrRect = new Rectangle(0, 0, ClientSize.Width, S(68));
@@ -1300,7 +1351,7 @@ namespace VictoryLauncher
                     g.DrawString("VICTORY", fTitle, bAcc, pad + wGta - S(3), S(12));
 
                 // Status badge pills in header subline
-                bool cacheOk = _engine == 1 ? _cacheM1Ok : _cacheM2Ok;
+                bool cacheOk = (_engine == 1 || _engine == 3) ? _cacheM1Ok : _cacheM2Ok;
                 int px = pad;
                 px = DrawHeaderBadge(g, px, S(42), "RX 6600 8GB", UiTheme.Cyan, fMicro, sfC) + S(6);
                 px = DrawHeaderBadge(g, px, S(42), "16GB RAM", UiTheme.Blue, fMicro, sfC) + S(6);
@@ -1318,19 +1369,26 @@ namespace VictoryLauncher
                 DrawEngineCard(
                     g, _eng1Rect,
                     L10n.T("MOTOR 1 · KLBF", "ENGINE 1 · KLBF"),
-                    "v2.6.0 • GPU Detile + Fase 2",
-                    L10n.T("PRINCIPAL", "MAIN"), UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
+                    "v2.6.0 • Estável",
+                    "", UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng2Rect,
-                    L10n.T("MOTOR 2 · BIGCHEESE", "ENGINE 2 · BIGCHEESE"),
-                    "AMD FSR3 + FG3 • Experimental",
+                    L10n.T("MOTOR 2 · AMD", "ENGINE 2 · AMD"),
+                    "BigCheese • FSR3",
                     "", UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fItem, fMicro, fMicro, sfC);
+                DrawEngineCard(
+                    g, _eng3Rect,
+                    L10n.T("MOTOR 3 · M3", "ENGINE 3 · M3"),
+                    "v1.0 • Zero-Copy",
+                    L10n.T("NOVO", "NEW"), UiTheme.Green, _engine == 3, _hoverCtrl == 17, fItem, fMicro, fMicro, sfC);
 
                 // Section 1: Clickable Version Dropdown Bar
                 var builds = ActiveBuilds;
-                string verHeader = _engine == 1
-                    ? L10n.T("VERSÃO DO MOTOR 1 (CLIQUE PARA ESCOLHER)", "ENGINE 1 VERSION (CLICK TO CHOOSE)")
-                    : L10n.T("VERSÃO DO MOTOR 2 (CLIQUE PARA ESCOLHER)", "ENGINE 2 VERSION (CLICK TO CHOOSE)");
+                string verHeader = _engine == 3
+                    ? L10n.T("VERSÃO DO MOTOR 3 ZERO-COPY (CLIQUE PARA ESCOLHER)", "ENGINE 3 ZERO-COPY VERSION (CLICK TO CHOOSE)")
+                    : (_engine == 1
+                        ? L10n.T("VERSÃO DO MOTOR 1 (CLIQUE PARA ESCOLHER)", "ENGINE 1 VERSION (CLICK TO CHOOSE)")
+                        : L10n.T("VERSÃO DO MOTOR 2 (CLIQUE PARA ESCOLHER)", "ENGINE 2 VERSION (CLICK TO CHOOSE)"));
                 g.DrawString(verHeader, fSec, bMut, pad, S(135));
                 DrawVersionSelectorBar(g, builds, engAccent, fItem, fItemSub, fPill, fMicro, sfC);
 
@@ -1386,7 +1444,7 @@ namespace VictoryLauncher
                     g.DrawPath(cp, cardPath);
                 }
 
-                bool isM1 = (_engine == 1);
+                bool isM1 = (_engine == 1 || _engine == 3);
                 if (isM1)
                 {
                     DrawToggle(g, _chkUnified, _unifiedMemory, L10n.T("Memória Unificada (Tiled)", "Unified Memory (Tiled)"), UiTheme.Cyan, !_verDropdownOpen && _hoverCtrl == 10, true);
@@ -1745,18 +1803,19 @@ namespace VictoryLauncher
             else if (_btnControls.Contains(e.Location)) _hoverCtrl = 1;
             else if (_btnShaders.Contains(e.Location)) _hoverCtrl = 2;
             else if (_btnLogs.Contains(e.Location)) _hoverCtrl = 3;
-            else if (_btnDiscordCfg.Contains(e.Location) && _engine == 1) _hoverCtrl = 4;
+            else if (_btnDiscordCfg.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 4;
             else if (_langPtRect.Contains(e.Location)) _hoverCtrl = 5;
             else if (_langEnRect.Contains(e.Location)) _hoverCtrl = 6;
             else if (_eng1Rect.Contains(e.Location)) _hoverCtrl = 7;
             else if (_eng2Rect.Contains(e.Location)) _hoverCtrl = 8;
+            else if (_eng3Rect.Contains(e.Location)) _hoverCtrl = 17;
             else if (_verBarRect.Contains(e.Location)) _hoverCtrl = 9;
             else if (_chkUnified.Contains(e.Location)) _hoverCtrl = 10;
             else if (_chkBoost.Contains(e.Location)) _hoverCtrl = 11;
             else if (_chkLite.Contains(e.Location)) _hoverCtrl = 12;
             else if (_chkHud.Contains(e.Location)) _hoverCtrl = 13;
-            else if (_chkDiscord.Contains(e.Location) && _engine == 1) _hoverCtrl = 14;
-            else if (_chkClose.Contains(e.Location) && _engine == 1) _hoverCtrl = 15;
+            else if (_chkDiscord.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 14;
+            else if (_chkClose.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 15;
             else if (_chkFrameGen.Contains(e.Location)) _hoverCtrl = 16;
 
             Cursor = (_hoverPreset >= 0 || _hoverCtrl >= 0) ? Cursors.Hand : Cursors.Default;
@@ -1838,6 +1897,11 @@ namespace VictoryLauncher
                 if (_engine != 2) { _engine = 2; _verDropdownOpen = false; _status = ""; ComputeLayout(); SaveConfig(); Invalidate(); }
                 return;
             }
+            if (_eng3Rect.Contains(e.Location))
+            {
+                if (_engine != 3) { _engine = 3; _verDropdownOpen = false; _status = ""; ComputeLayout(); SaveConfig(); Invalidate(); }
+                return;
+            }
 
             for (int i = 0; i < _presetRects.Length; i++)
             {
@@ -1847,7 +1911,7 @@ namespace VictoryLauncher
                 }
             }
 
-            if (_engine == 1)
+            if (_engine == 1 || _engine == 3)
             {
                 if (_chkUnified.Contains(e.Location)) { _unifiedMemory = !_unifiedMemory; SaveConfig(); Invalidate(); }
                 else if (_chkBoost.Contains(e.Location)) { _cpuGpuBoost = !_cpuGpuBoost; SaveConfig(); Invalidate(); }
@@ -1875,7 +1939,7 @@ namespace VictoryLauncher
             if (_btnControls.Contains(e.Location)) { OpenControlsDialog(); }
             else if (_btnShaders.Contains(e.Location))
             {
-                string bat = (_engine == 1) ? Motor1PrecompileBat : Motor2PrecompileBat;
+                string bat = (_engine == 1 || _engine == 3) ? Motor1PrecompileBat : Motor2PrecompileBat;
                 if (File.Exists(bat))
                     Process.Start(new ProcessStartInfo { FileName = bat, WorkingDirectory = Path.GetDirectoryName(bat), UseShellExecute = true });
                 else { _status = L10n.T("Script de pré-compilação não encontrado.", "Precompile script not found."); Invalidate(); }
@@ -1959,7 +2023,7 @@ namespace VictoryLauncher
             PresetEntry preset = presets[SelectedPreset];
             SaveConfig();
 
-            string script = !string.IsNullOrEmpty(build.ScriptPath) ? build.ScriptPath : ((_engine == 1) ? Motor1Ps1 : Motor2BigCheesePs1);
+            string script = !string.IsNullOrEmpty(build.ScriptPath) ? build.ScriptPath : (_engine == 3 ? Motor3Ps1 : (_engine == 1 ? Motor1Ps1 : Motor2BigCheesePs1));
             if (!File.Exists(script))
             {
                 _status = L10n.T("Script não encontrado: ", "Script not found: ") + Path.GetFileName(script);
@@ -1969,7 +2033,7 @@ namespace VictoryLauncher
 
             var parts = new List<string>();
             if (!string.IsNullOrEmpty(preset.Args)) parts.Add(preset.Args);
-            if (_engine == 1)
+            if (_engine == 1 || _engine == 3)
             {
                 parts.Add("-ExePath \"" + build.ExePath + "\"");
                 if (_frameGen && (string.IsNullOrEmpty(preset.Args) || (preset.Args.IndexOf("-SimpleUpscale", StringComparison.OrdinalIgnoreCase) < 0 && preset.Args.IndexOf("-Safe", StringComparison.OrdinalIgnoreCase) < 0)))
@@ -2022,7 +2086,7 @@ namespace VictoryLauncher
                 if (_closeOnLaunch) Close();
                 else
                 {
-                    string engLbl = _engine == 1 ? L10n.T("Motor 1", "Engine 1") : L10n.T("Motor 2", "Engine 2");
+                    string engLbl = _engine == 3 ? L10n.T("Motor 3", "Engine 3") : (_engine == 1 ? L10n.T("Motor 1", "Engine 1") : L10n.T("Motor 2", "Engine 2"));
                     _status = L10n.T("Iniciado: ", "Launched: ") + engLbl + " • " + build.Name;
                     TrimMemory();
                     Invalidate();
