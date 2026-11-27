@@ -856,8 +856,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
                 _m3Builds.Add(new BuildEntry
                 {
-                    Name = "Atual (v1.0.0)",
-                    Meta = "Zero-Copy MemoryFabric O(1) Radix + 64MB Slabs + Detile 128MB • " + dt,
+                    Name = "Rodrion-VI (v1.1.0)",
+                    Meta = "Zero-Copy Fabric + Mirror Hooks O(1) + Sub-Cell InPlace • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor3Ps1,
                     ExePath = liveM3,
@@ -1378,14 +1378,14 @@ namespace VictoryLauncher
                     "", UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng3Rect,
-                    L10n.T("MOTOR 3 · M3", "ENGINE 3 · M3"),
-                    "v1.0 • Zero-Copy",
+                    "RODRION-VI",
+                    "v1.1 • Zero-Copy",
                     L10n.T("NOVO", "NEW"), UiTheme.Green, _engine == 3, _hoverCtrl == 17, fItem, fMicro, fMicro, sfC);
 
                 // Section 1: Clickable Version Dropdown Bar
                 var builds = ActiveBuilds;
                 string verHeader = _engine == 3
-                    ? L10n.T("VERSÃO DO MOTOR 3 ZERO-COPY (CLIQUE PARA ESCOLHER)", "ENGINE 3 ZERO-COPY VERSION (CLICK TO CHOOSE)")
+                    ? L10n.T("VERSÃO DO RODRION-VI ZERO-COPY (CLIQUE PARA ESCOLHER)", "RODRION-VI ZERO-COPY VERSION (CLICK TO CHOOSE)")
                     : (_engine == 1
                         ? L10n.T("VERSÃO DO MOTOR 1 (CLIQUE PARA ESCOLHER)", "ENGINE 1 VERSION (CLICK TO CHOOSE)")
                         : L10n.T("VERSÃO DO MOTOR 2 (CLIQUE PARA ESCOLHER)", "ENGINE 2 VERSION (CLICK TO CHOOSE)"));
@@ -2086,7 +2086,7 @@ namespace VictoryLauncher
                 if (_closeOnLaunch) Close();
                 else
                 {
-                    string engLbl = _engine == 3 ? L10n.T("Motor 3", "Engine 3") : (_engine == 1 ? L10n.T("Motor 1", "Engine 1") : L10n.T("Motor 2", "Engine 2"));
+                    string engLbl = _engine == 3 ? "Rodrion-VI" : (_engine == 1 ? L10n.T("Motor 1", "Engine 1") : L10n.T("Motor 2", "Engine 2"));
                     _status = L10n.T("Iniciado: ", "Launched: ") + engLbl + " • " + build.Name;
                     TrimMemory();
                     Invalidate();

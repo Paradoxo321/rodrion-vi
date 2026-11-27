@@ -2907,6 +2907,11 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     if len == 0 {
         return None;
     }
+    // Rodrion-VI (`VICTORY_MOTOR3=1`): O(1) lock-free MemoryFabric lookup
+    // bypasses HeapShadowCache misses, extent math, and BUFFERS RwLock.
+    if let Some(shadow) = crate::fabric::find(address, len) {
+        return Some((shadow, address, len));
+    }
     if heap_buffer_slim() {
         HEAP_BUFFER_SLIM_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (resolved, saved_dup) = resolve_buffer_copy_slim(
@@ -3200,6 +3205,11 @@ fn buffer_copy_with_cache(
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
+    }
+    // Rodrion-VI (`VICTORY_MOTOR3=1`): O(1) lock-free MemoryFabric lookup
+    // bypasses HeapShadowCache misses, extent math, and BUFFERS RwLock.
+    if let Some(shadow) = crate::fabric::find(address, len) {
+        return Some((shadow, address, len));
     }
     let slim = heap_buffer_slim();
     if slim {

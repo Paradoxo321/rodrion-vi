@@ -454,6 +454,38 @@ impl<C: Clone> Picked<C> {
         self.keep(slot, key, copy, [from, to], record, entry, unordered);
     }
 
+    /// Rodrion-VI (`VICTORY_MOTOR3=1`): records a zero-copy slot's descriptor
+    /// `record` so `plan_ex` skips it whenever unchanged, without inserting
+    /// into `self.copies` or merging refresh spans.
+    pub(crate) fn keep_zero_copy(
+        &mut self,
+        slot: u32,
+        record: Record,
+        entry: Option<u32>,
+        unordered: bool,
+    ) {
+        if let Some(existing) = self.slots.get_mut(&slot)
+            && existing.copy == 0
+        {
+            let old_record = existing.record;
+            existing.record = record;
+            existing.unordered = unordered;
+            if old_record != record {
+                self.note_entry(slot, entry);
+            }
+            return;
+        }
+        let was_present = self.slots.contains_key(&slot);
+        self.forget(slot);
+        self.note_entry(slot, entry);
+        self.slots.insert(slot, Slot { copy: 0, from: 0, to: 0, record, unordered });
+        if self.spread && !was_present {
+            let s = u64::from(slot);
+            self.scan_buckets[(s % self.scan_every) as usize].push(slot);
+            self.full_buckets[(s % FULL_EVERY) as usize].push(slot);
+        }
+    }
+
     /// Slot `slot` holds a buffer view whose memory has no host copy yet.
     pub(crate) fn orphan(&mut self, slot: u32, record: Record, entry: Option<u32>) {
         let was_orphan = self.orphans.contains_key(&slot);
@@ -502,6 +534,9 @@ impl<C: Clone> Picked<C> {
             // As the old pass did: from every view, every pass.
             let mut spans: HashMap<usize, (u64, u64)> = HashMap::new();
             for s in self.slots.values() {
+                if s.copy == 0 {
+                    continue;
+                }
                 let span = spans.entry(s.copy).or_insert((s.from, s.to));
                 span.0 = span.0.min(s.from);
                 span.1 = span.1.max(s.to);

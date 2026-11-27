@@ -419,7 +419,7 @@ pub(crate) fn line(frames: f64) {
     let live_mb = STATS[4].load(Ordering::Relaxed) >> 20;
     if slabs > 0 || lookups > 0.0 || skipped > 0.0 {
         tracing::info!(
-            "motor 3 zero-copy fabric (VICTORY_MOTOR3=1): {slabs} slabs ({} MB), {live} allocs ({live_mb} MB); per frame: {lookups:.0} O(1) lookups, {skipped:.0} refreshes skipped (0 copy)",
+            "Rodrion-VI zero-copy fabric (VICTORY_MOTOR3=1): {slabs} slabs ({} MB), {live} allocs ({live_mb} MB); per frame: {lookups:.0} O(1) lookups, {skipped:.0} refreshes skipped (0 copy)",
             slabs * (SLAB_BYTES as u64 >> 20),
         );
     }

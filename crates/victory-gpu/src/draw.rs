@@ -862,6 +862,11 @@ fn heap_buffer_pass(
                 if host.shows(index, &shadow.buffer) == Some(false) {
                     HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
                 }
+                if crate::fabric::on() && shadow.is_zero_copy() {
+                    crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
+                    ranges.keep_zero_copy(index, rec, entry, unordered);
+                    continue;
+                }
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
                 if fast {
                     ranges.keep_fast(index, key, &shadow, [address, address + len], rec, entry, unordered);
@@ -930,6 +935,11 @@ fn heap_buffer_pass(
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
             let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+            if crate::fabric::on() && shadow.is_zero_copy() {
+                crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
+                ranges.keep_zero_copy(index, rec, entry, unordered);
+                continue;
+            }
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
             let t2 = std::time::Instant::now();
             if fast {

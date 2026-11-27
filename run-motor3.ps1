@@ -368,7 +368,7 @@ $ModeDesc = if ($SeriesX) {
 } else {
     "Series S + AMD FSR 2.4 ($ResTag)"
 }
-Write-Host "Iniciando GTA VI MOTOR 3 v1.0 ZERO-COPY [$ModeDesc | MemoryFabric=1 | Detile=128MB | ${WideThreads}T]" -ForegroundColor Cyan
+Write-Host "Iniciando GTA VI RODRION-VI v1.1.0 ZERO-COPY [$ModeDesc | MemoryFabric=1 | MirrorHooks=O(1) | Detile=128MB | ${WideThreads}T]" -ForegroundColor Cyan
 Write-Host "Cache: $CacheStatus | Log: $LogFile" -ForegroundColor Green
 $ErrorActionPreference = "Continue"
 try {

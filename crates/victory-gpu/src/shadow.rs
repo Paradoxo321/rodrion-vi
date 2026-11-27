@@ -5227,7 +5227,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // Sub-cell in-place fallback: if the 4 MiB cell has unmapped holes or
     // multiple `VirtualAlloc2` blocks, open the maximal committed `MEM_PRIVATE`
     // run inside the cell that covers `[address, end)`!
-    if !unsized_ask
+    if (!unsized_ask || crate::fabric::on())
         && crate::inplace::level() >= 1
         && let Some((sub_start, sub_len)) =
             crate::inplace::private_span_in_cell(address, end, cell, cell + WINDOW)
