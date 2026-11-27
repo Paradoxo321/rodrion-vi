@@ -100,6 +100,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let orig_protect = protect;
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -187,6 +188,9 @@ pub extern "system" fn XMemVirtualAlloc(
                 "renderer port 1: 32-bit graphics reservation recorded (VICTORY_PORT_CONSTANTS)"
             );
         }
+    }
+    if !at.is_null() {
+        victory_gpu::title_memory_reserved(at as usize, size, orig_protect);
     }
     at
 }
@@ -355,6 +359,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             {
                 victory_gpu::title_memory_freeing(address as usize, mbi.RegionSize);
             }
+            victory_gpu::title_memory_freed(address as usize);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }

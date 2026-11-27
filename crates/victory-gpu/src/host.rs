@@ -4782,7 +4782,11 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && seen.insert((copy, lo, hi)) {
+                        let piece_range = (r.shadow.start as usize + lo, r.shadow.start as usize + hi);
+                        if lo < hi
+                            && !crate::wcskip::skip_back(r.shadow.len, piece_range, (hi - lo) as u64)
+                            && seen.insert((copy, lo, hi))
+                        {
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
@@ -5018,7 +5022,11 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo >= hi || !seen.insert((copy, lo, hi)) {
+                        let piece_range = (r.shadow.start as usize + lo, r.shadow.start as usize + hi);
+                        if lo >= hi
+                            || crate::wcskip::skip_back(r.shadow.len, piece_range, (hi - lo) as u64)
+                            || !seen.insert((copy, lo, hi))
+                        {
                             continue;
                         }
                         let from = inflight_piece_from(&r.span, p);
@@ -5255,7 +5263,11 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                let piece_range = (r.shadow.start as usize + lo, r.shadow.start as usize + hi);
+                if lo < hi
+                    && !crate::wcskip::skip_back(r.shadow.len, piece_range, (hi - lo) as u64)
+                    && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi))
+                {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
                 }
@@ -8723,6 +8735,28 @@ struct Meter {
     caption: Option<Vec<u16>>,
 }
 
+/// `VICTORY_PROCESS_PRIO=1` (default off): raises process priority to `ABOVE_NORMAL`
+/// and lowers background meter thread priority to `BELOW_NORMAL` so telemetry/OS tasks
+/// do not preempt the submitting thread on 6-core CPUs.
+pub(crate) fn process_prio_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_PRIO").is_some_and(|v| v == "1"))
+}
+
+pub fn apply_process_priority() {
+    if !process_prio_on() {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: valid pseudo-handle for current process.
+    let ok = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+    if ok != 0 {
+        tracing::info!("process priority raised to ABOVE_NORMAL (VICTORY_PROCESS_PRIO=1)");
+    }
+}
+
 fn meter_thread_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_METER_THREAD").is_some_and(|v| v == "1"))
@@ -8746,6 +8780,15 @@ fn meter_sender() -> &'static std::sync::mpsc::SyncSender<MeterSnapshot> {
         let _ = std::thread::Builder::new()
             .name("victory-meter".into())
             .spawn(move || {
+                if process_prio_on() {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: lowers priority of our dedicated meter logging thread.
+                    unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
                 while let Ok(snap) = rx.recv() {
                     log_meter_snapshot(snap);
                 }
@@ -8832,6 +8875,7 @@ fn log_meter_snapshot(s: MeterSnapshot) {
     crate::descriptor::sync_line(frames);
     crate::port_descriptors::line(frames);
     crate::texture::backoff_line(frames);
+    crate::wcskip::line(frames);
     if sync_heaps_smart() {
         let [skip, ran] =
             [0, 1].map(|i| SYNC_HEAPS_SMART_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -10517,6 +10561,9 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(!super::plane_now());
         if std::env::var_os("VICTORY_METER_THREAD").is_none() {
             assert!(!super::meter_thread_on());
+        }
+        if std::env::var_os("VICTORY_PROCESS_PRIO").is_none() {
+            assert!(!super::process_prio_on());
         }
     }
 }

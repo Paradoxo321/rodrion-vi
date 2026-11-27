@@ -45,8 +45,8 @@ pub(crate) struct Shadow {
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
-    start: u64,
-    len: u64,
+    pub(crate) start: u64,
+    pub(crate) len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
@@ -920,7 +920,79 @@ impl Flights {
 /// later flight at this moment, and a store there, even of the value just
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
+/// `VICTORY_MERGE_AVX2=1` (default off): vectorizes 3-way `merge_piece` in AVX2 (32 bytes/iter)
+/// and reuses a per-thread scratch buffer in `card_merge_relay` instead of `title.clone()`.
+pub(crate) fn merge_avx2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_AVX2").is_some_and(|v| v == "1"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_blendv_epi8, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_setzero_si256, _mm256_storeu_si256, _mm256_testz_si256,
+        _mm256_xor_si256,
+    };
+    let len = now.len().min(held.len()).min(title.len());
+    let mut i = 0usize;
+    let mut acc_diff = _mm256_setzero_si256();
+    let n_ptr = now.as_ptr();
+    let h_ptr = held.as_mut_ptr();
+    let t_ptr = title.as_mut_ptr();
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, all three slices have at least `len` bytes.
+        let (vn, vh) = unsafe {
+            (
+                _mm256_loadu_si256(n_ptr.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(h_ptr.add(i).cast::<__m256i>()),
+            )
+        };
+        let eq = _mm256_cmpeq_epi8(vn, vh);
+        if _mm256_movemask_epi8(eq) != -1 {
+            // SAFETY: `i + 32 <= len`, valid unaligned load/store within slice bounds.
+            unsafe {
+                let vt = _mm256_loadu_si256(t_ptr.add(i).cast::<__m256i>());
+                // Where `vn == vh` (`eq == 0xFF`), keep `vt`; else (`vn != vh`), take `vn`.
+                let merged = _mm256_blendv_epi8(vn, vt, eq);
+                acc_diff = _mm256_or_si256(acc_diff, _mm256_xor_si256(merged, vt));
+                _mm256_storeu_si256(t_ptr.add(i).cast::<__m256i>(), merged);
+                _mm256_storeu_si256(h_ptr.add(i).cast::<__m256i>(), vn);
+            }
+        }
+        i += 32;
+    }
+    let mut differs = u8::from(_mm256_testz_si256(acc_diff, acc_diff) == 0);
+    while i < len {
+        let n = now[i];
+        if n != held[i] {
+            differs |= n ^ title[i];
+            title[i] = n;
+            held[i] = n;
+        }
+        i += 1;
+    }
+    differs != 0
+}
+
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if merge_avx2() && has_avx2() {
+        // SAFETY: runtime AVX2 detection succeeded above.
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let len = now.len().min(held.len()).min(title.len());
     let (n_chunks, n_tail) = now[..len].as_chunks::<32>();
     let (h_chunks, h_tail) = held[..len].as_chunks_mut::<32>();
@@ -2347,6 +2419,34 @@ mod merge_tests {
             let mut streamed = Vec::new();
             super::for_each_changed_run_mut(&now, &mut held_copy, |at, dst| streamed.push((at, dst.len())));
             assert_eq!(streamed, changed_runs(&now, &was));
+        }
+    }
+
+    #[test]
+    fn merge_avx2_defaults_off_and_matches_scalar_merge_piece() {
+        if std::env::var_os("VICTORY_MERGE_AVX2").is_none() {
+            assert!(!super::merge_avx2());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if super::has_avx2() {
+            for len in [0usize, 1, 15, 31, 32, 33, 64, 95, 128, 257] {
+                let base: Vec<u8> = (0..len).map(|i| (i * 17 + 3) as u8).collect();
+                let mut now = base.clone();
+                let mut t_base = base.clone();
+                for i in (0..len).step_by(7) {
+                    now[i] ^= 0x5a;
+                }
+                for i in (0..len).step_by(11) {
+                    t_base[i] ^= 0x33;
+                }
+                let (mut h1, mut t1) = (base.clone(), t_base.clone());
+                let (mut h2, mut t2) = (base.clone(), t_base.clone());
+                let r1 = super::merge_piece_scalar(&now, &mut h1, &mut t1);
+                let r2 = unsafe { super::merge_piece_avx2(&now, &mut h2, &mut t2) };
+                assert_eq!(r1, r2, "len={len}");
+                assert_eq!(h1, h2, "held mismatch len={len}");
+                assert_eq!(t1, t2, "title mismatch len={len}");
+            }
         }
     }
 }
@@ -4080,7 +4180,19 @@ impl Shadow {
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         // The stretch as read: what the card did not change is the
         // title's, and may have been written again since.
-        let as_read = (mapped && (merge_race_on() || crate::plaincopy::put_on())).then(|| title.clone());
+        let need_as_read = mapped && (merge_race_on() || crate::plaincopy::put_on());
+        let use_scratch = need_as_read && merge_avx2();
+        let as_read_owned = (need_as_read && !use_scratch).then(|| title.clone());
+        thread_local! {
+            static AS_READ_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if use_scratch {
+            AS_READ_SCRATCH.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                buf.clear();
+                buf.extend_from_slice(title);
+            });
+        }
         let mut changed = false;
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
@@ -4105,13 +4217,23 @@ impl Shadow {
             return n;
         }
         crate::watch::writing(start + at, n);
-        if merge_race_on() {
-            merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
-        }
-        if !as_read
-            .as_deref()
-            .is_some_and(|was| crate::plaincopy::put_changed((start + at) as *mut u8, was, title))
-        {
+        let put_ok = if use_scratch {
+            AS_READ_SCRATCH.with(|cell| {
+                let buf = cell.borrow();
+                if merge_race_on() {
+                    merge_race(Some(&buf[..]), (self.start, self.len), start + at, &title[..], "card relay");
+                }
+                crate::plaincopy::put_changed((start + at) as *mut u8, &buf[..], title)
+            })
+        } else {
+            if merge_race_on() {
+                merge_race(as_read_owned.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
+            }
+            as_read_owned
+                .as_deref()
+                .is_some_and(|was| crate::plaincopy::put_changed((start + at) as *mut u8, was, title))
+        };
+        if !put_ok {
             crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         }
         n

@@ -80,10 +80,14 @@ mod texture;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod wcskip;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
-pub use host::{frame_rate, on_failure};
+pub use host::{apply_process_priority, frame_rate, on_failure};
+#[cfg(windows)]
+pub use wcskip::{title_memory_freed, title_memory_reserved};
 #[cfg(windows)]
 pub use inplace::{
     title_memory_freeing, title_memory_freeing_sync, title_memory_section,
