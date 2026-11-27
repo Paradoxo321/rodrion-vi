@@ -193,7 +193,7 @@ pub(crate) fn sync_in_place() -> bool {
 }
 
 #[cfg(windows)]
-fn slice_committed(ptr: usize, len: usize) -> bool {
+fn slice_committed_cached(ptr: usize, len: usize, cached: &mut (usize, usize)) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
@@ -203,6 +203,9 @@ fn slice_committed(ptr: usize, len: usize) -> bool {
     let Some(end) = ptr.checked_add(len) else {
         return false;
     };
+    if ptr >= cached.0 && end <= cached.1 {
+        return true;
+    }
     let mut at = ptr;
     while at < end {
         // SAFETY: plain out struct filled by `VirtualQuery`.
@@ -212,13 +215,49 @@ fn slice_committed(ptr: usize, len: usize) -> bool {
         if n == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
             return false;
         }
-        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let reg_start = info.BaseAddress as usize;
+        let next = reg_start.saturating_add(info.RegionSize);
         if next <= at {
             return false;
+        }
+        if at == ptr && next >= end {
+            *cached = (reg_start, next);
+            return true;
         }
         at = next;
     }
     true
+}
+
+/// Splits `(from, to, is_check)` ranges into up to `threads` byte-balanced buckets so
+/// large 64 KiB fallback pages at the tail of Port #2's `parts` spread across all workers.
+#[cfg(any(windows, test))]
+fn split_weighted_parts(
+    parts: &[(usize, usize, bool)],
+    threads: usize,
+) -> Vec<Vec<(usize, usize, bool)>> {
+    let threads = threads.max(1);
+    if parts.is_empty() || threads == 1 {
+        return vec![parts.to_vec()];
+    }
+    let total_bytes: usize = parts.iter().map(|&(a, b, _)| b.saturating_sub(a)).sum();
+    let target = total_bytes.div_ceil(threads).max(4096);
+    let mut buckets: Vec<Vec<(usize, usize, bool)>> = Vec::with_capacity(threads);
+    let mut cur: Vec<(usize, usize, bool)> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for &p in parts {
+        let len = p.1.saturating_sub(p.0);
+        if !cur.is_empty() && cur_bytes + len > target && buckets.len() + 1 < threads {
+            buckets.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur.push(p);
+        cur_bytes += len;
+    }
+    if !cur.is_empty() {
+        buckets.push(cur);
+    }
+    buckets
 }
 
 #[inline]
@@ -309,6 +348,22 @@ pub(crate) fn sync_heaps() {
             let mut b_saved = 0u64;
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut batch: Vec<(u32, u64)> = Vec::new();
+            let mut cached_region: (usize, usize) = (0, 0);
+            let _chunk_guard = if in_place_on {
+                let mut min_from = usize::MAX;
+                let mut max_to = 0usize;
+                for &(from, to, _) in slice {
+                    min_from = min_from.min(from);
+                    max_to = max_to.max(to);
+                }
+                if max_to > min_from {
+                    crate::watch::title_memory_reading_now(min_from, max_to - min_from)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for &(from, to, is_check) in slice {
                 let full_len = to - from;
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -338,15 +393,10 @@ pub(crate) fn sync_heaps() {
                     (from, to, slots)
                 };
                 let len = copy_to - copy_from;
-                let _read_guard = if in_place_on {
-                    crate::watch::title_memory_reading_now(copy_from, len)
-                } else {
-                    None
-                };
-                let bytes: Option<&[u8]> = if _read_guard.is_some()
-                    && slice_committed(copy_from, len)
+                let bytes: Option<&[u8]> = if _chunk_guard.is_some()
+                    && slice_committed_cached(copy_from, len, &mut cached_region)
                 {
-                    // SAFETY: `_read_guard` keeps mappings stable and `slice_committed` verified RW commit.
+                    // SAFETY: `_chunk_guard` keeps mappings stable across `slice` and `slice_committed_cached` verified RW commit.
                     Some(unsafe { std::slice::from_raw_parts(copy_from as *const u8, len) })
                 } else {
                     if page_bytes.capacity() < len {
@@ -416,20 +466,28 @@ pub(crate) fn sync_heaps() {
         }
         };
         let wide_min = sync_wide_min(skip_tabled_pages, desc_sync_fused());
-        let dirty_batch: Vec<(u32, u64)> = if wide_sync() && parts.len() >= wide_min {
+        let total_scan_bytes: usize = parts.iter().map(|&(a, b, _)| b.saturating_sub(a)).sum();
+        let use_wide = wide_sync()
+            && parts.len() >= wide_min
+            && (!in_place_on || total_scan_bytes >= (16 << 10));
+        let dirty_batch: Vec<(u32, u64)> = if use_wide {
             wide_calls += 1;
             // Reuse persistent `wide_run` thread pool instead of spawning fresh
             // OS threads 40-80x/frame via `std::thread::scope`.
             let threads = crate::shadow::wide_threads().clamp(2, 8);
-            let chunk = parts.len().div_ceil(threads).max(4);
+            let buckets: Vec<Vec<(usize, usize, bool)>> = if in_place_on {
+                split_weighted_parts(&parts, threads)
+            } else {
+                let chunk = parts.len().div_ceil(threads).max(4);
+                parts.chunks(chunk).map(|s| s.to_vec()).collect()
+            };
             let host_ptr = host as *const host::HostHeap as usize;
             let results: std::sync::Arc<
                 std::sync::Mutex<Vec<(u64, u64, u64, u64, u64, u64, Vec<(u32, u64)>)>>,
             > = std::sync::Arc::default();
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = parts
-                .chunks(chunk)
-                .map(|slice| {
-                    let owned: Vec<(usize, usize, bool)> = slice.to_vec();
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = buckets
+                .into_iter()
+                .map(|owned| {
                     let results = results.clone();
                     let scan_chunk = scan_chunk.clone();
                     Box::new(move || {
@@ -1819,5 +1877,24 @@ mod tests {
         assert_eq!(super::sync_wide_min(false, true), 4);
         assert_eq!(super::sync_wide_min(true, false), 16);
         assert_eq!(super::sync_wide_min(true, true), 4);
+
+        // 100 tiny 64B mark runs + 16 huge 64 KiB fallback pages must balance across 8 workers.
+        let mut mixed: Vec<(usize, usize, bool)> = (0..100)
+            .map(|i| (0x1000_0000 + i * 128, 0x1000_0000 + i * 128 + 64, false))
+            .collect();
+        for p in 0..16 {
+            let base = 0x2000_0000 + p * 65536;
+            mixed.push((base, base + 65536, true));
+        }
+        let buckets = super::split_weighted_parts(&mixed, 8);
+        assert!(buckets.len() >= 6 && buckets.len() <= 8);
+        let max_bucket_checks = buckets
+            .iter()
+            .map(|b| b.iter().filter(|&&(_, _, chk)| chk).count())
+            .max()
+            .unwrap_or(0);
+        assert!(max_bucket_checks <= 3, "fallback pages must spread evenly, got max={max_bucket_checks}");
+        let total_items: usize = buckets.iter().map(Vec::len).sum();
+        assert_eq!(total_items, mixed.len());
     }
 }
