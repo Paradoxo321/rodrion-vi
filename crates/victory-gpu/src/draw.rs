@@ -633,6 +633,10 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// pass over buffer views looked at, and `[2]` is the unchanged slots skipped
 /// by `VICTORY_HEAP_RECORD_FAST=1`; since the last frame line.
 pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Internal timing breakdown of `heap_buffer_pass` in microseconds:
+/// `[0]` `plan_ex`, `[1]` `mirror_for_heap` (worker sum), `[2]` `buffer_copy_cached`
+/// (worker sum), `[3]` `ranges.keep_fast` + `spans`.
+pub(crate) static HEAP_PASS_BREAKDOWN_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -749,6 +753,7 @@ fn heap_buffer_pass(
     let changed = host.buffer_changes();
     let record_fn = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
     let fast = crate::heap_pass::record_fast();
+    let plan_t = std::time::Instant::now();
     let (slots, skipped) = ranges.plan_ex(
         changed,
         || host.buffer_slots(),
@@ -756,6 +761,7 @@ fn heap_buffer_pass(
         crate::descriptor::record_entry,
         fast,
     );
+    HEAP_PASS_BREAKDOWN_US[0].fetch_add(plan_t.elapsed().as_micros() as u64, Ordering::Relaxed);
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
     HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -789,6 +795,7 @@ fn heap_buffer_pass(
                     let host = unsafe { &*(host_ptr as *const crate::descriptor::host::HostHeap) };
                     let mut shadow_cache = crate::descriptor::host::HeapShadowCache::new();
                     let mut out = Vec::with_capacity(owned.len());
+                    let (mut mirror_ns, mut shadow_ns) = (0u64, 0u64);
                     for (index, handle) in owned {
                         let Some(handle) = handle else {
                             out.push((index, None));
@@ -801,20 +808,27 @@ fn heap_buffer_pass(
                             out.push((index, None));
                             continue;
                         }
+                        let t0 = std::time::Instant::now();
                         let Some(view) = (if slim {
                             host.mirror_for_heap_words(index, handle, rec)
                         } else {
                             host.mirror_for_heap(index, handle)
                         }) else {
+                            mirror_ns += t0.elapsed().as_nanos() as u64;
                             out.push((index, None));
                             continue;
                         };
+                        mirror_ns += t0.elapsed().as_nanos() as u64;
+                        let t1 = std::time::Instant::now();
                         let resolved = crate::descriptor::host::buffer_copy_cached(&view, &mut shadow_cache).map(|(shadow, address, len)| {
                             let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
                             (shadow, address, len, unordered)
                         });
+                        shadow_ns += t1.elapsed().as_nanos() as u64;
                         out.push((index, Some((rec, entry, resolved))));
                     }
+                    HEAP_PASS_BREAKDOWN_US[1].fetch_add(mirror_ns / 1000, Ordering::Relaxed);
+                    HEAP_PASS_BREAKDOWN_US[2].fetch_add(shadow_ns / 1000, Ordering::Relaxed);
                     shadow_cache.flush_stats();
                     chunks_out.lock().unwrap_or_else(|e| e.into_inner()).push(out);
                 }) as Box<dyn FnOnce() + Send>
@@ -822,6 +836,7 @@ fn heap_buffer_pass(
             .collect();
         crate::shadow::wide_run(jobs);
         let chunks = std::mem::take(&mut *chunks_out.lock().unwrap_or_else(|e| e.into_inner()));
+        let ranges_t = std::time::Instant::now();
         for part in chunks {
             for (index, item) in part {
                 let Some((rec, entry, resolved)) = item else {
@@ -844,6 +859,7 @@ fn heap_buffer_pass(
                 }
             }
         }
+        HEAP_PASS_BREAKDOWN_US[3].fetch_add(ranges_t.elapsed().as_micros() as u64, Ordering::Relaxed);
         if alive && let Some(why) = crate::descriptor::host::device_removed() {
             alive = false;
             GONE.store(true, Ordering::Relaxed);
@@ -853,6 +869,7 @@ fn heap_buffer_pass(
         let _ = alive;
     } else {
         let mut shadow_cache = crate::descriptor::host::HeapShadowCache::new();
+        let (mut mirror_ns, mut shadow_ns, mut ranges_ns) = (0u64, 0u64, 0u64);
         for (n, &index) in slots.iter().enumerate() {
             let Some(handle) = heap.handle(index) else {
                 ranges.forget(index);
@@ -865,14 +882,17 @@ fn heap_buffer_pass(
                 ranges.forget(index);
                 continue;
             }
+            let t0 = std::time::Instant::now();
             let Some(view) = (if slim {
                 host.mirror_for_heap_words(index, handle, rec)
             } else {
                 host.mirror_for_heap(index, handle)
             }) else {
+                mirror_ns += t0.elapsed().as_nanos() as u64;
                 ranges.forget(index);
                 continue;
             };
+            mirror_ns += t0.elapsed().as_nanos() as u64;
             if alive
                 && n % 64 == 63
                 && let Some(why) = crate::descriptor::host::device_removed()
@@ -887,26 +907,36 @@ fn heap_buffer_pass(
                 tracing::error!(why, slot = index, "the host device went while buffer views of the heap were made; one of: {last:#?}");
                 crate::host::log_removal_context();
             }
+            let t1 = std::time::Instant::now();
             let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy_cached(&view, &mut shadow_cache) else {
+                shadow_ns += t1.elapsed().as_nanos() as u64;
                 ranges.orphan(index, rec, entry);
                 continue;
             };
+            shadow_ns += t1.elapsed().as_nanos() as u64;
             #[cfg(feature = "diagnostics")]
             if host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
             let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            let t2 = std::time::Instant::now();
             if fast {
                 ranges.keep_fast(index, key, &shadow, [address, address + len], rec, entry, unordered);
             } else {
                 ranges.keep(index, key, &shadow, [address, address + len], rec, entry, unordered);
             }
+            ranges_ns += t2.elapsed().as_nanos() as u64;
         }
+        HEAP_PASS_BREAKDOWN_US[1].fetch_add(mirror_ns / 1000, Ordering::Relaxed);
+        HEAP_PASS_BREAKDOWN_US[2].fetch_add(shadow_ns / 1000, Ordering::Relaxed);
+        HEAP_PASS_BREAKDOWN_US[3].fetch_add(ranges_ns / 1000, Ordering::Relaxed);
         shadow_cache.flush_stats();
     }
+    let spans_t = std::time::Instant::now();
     let views = ranges.views() as u32;
     let spans = ranges.spans();
+    HEAP_PASS_BREAKDOWN_US[3].fetch_add(spans_t.elapsed().as_micros() as u64, Ordering::Relaxed);
     drop(kept);
     let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
     static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);

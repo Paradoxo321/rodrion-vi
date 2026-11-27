@@ -57,6 +57,7 @@ pub(crate) fn wanted(resource: This) -> bool {
 /// its texels go once the list has run.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    capacity: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -64,6 +65,12 @@ pub(crate) struct Back {
     /// The texture's title memory and its layout's bytes.
     at: usize,
     size: usize,
+}
+
+impl Back {
+    pub(crate) fn into_buffer(self) -> (u64, ID3D12Resource) {
+        (self.capacity, self.buffer)
+    }
 }
 
 /// Records into `list` the copy of `texture` (title resource `resource`'s
@@ -92,7 +99,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, resource: This, texture: 
             Some(&mut total),
         )
     };
-    let buffer = host.read_back_buffer(total)?;
+    let (capacity, buffer) = host.acquire_readback(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -112,7 +119,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, resource: This, texture: 
     if COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
         tracing::info!(width = desc.Width, height = desc.Height, format = desc.Format.0, swizzle = layout.desc.swizzle.0, at = format_args!("{at:#x}"), "a texture shaders wrote is copied back into title memory, the first (VICTORY_TEXTURE_BACK)");
     }
-    Some(Back { buffer, footprints, rows, mips, layout, at, size })
+    Some(Back { buffer, capacity, footprints, rows, mips, layout, at, size })
 }
 
 /// Textures copied back since the start.

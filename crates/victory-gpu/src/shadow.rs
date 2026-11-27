@@ -2606,6 +2606,59 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+unsafe fn differing_raw(
+    start: usize,
+    data: *const u8,
+    from: usize,
+    to: usize,
+    before: &[u8],
+) -> Vec<(usize, usize)> {
+    let data = data as usize;
+    let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let mut at = a;
+        while at < b {
+            let n = (PIECE - (start + at) % PIECE).min(b - at);
+            // SAFETY: inside caller-guaranteed live mapping while results are compared.
+            let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
+            if host != &before[at - from..at - from + n] {
+                found.push((at, n));
+            }
+            at += n;
+        }
+        found
+    };
+    const PER_THREAD: usize = 16 << 20;
+    let threads = ((to - from) / PER_THREAD).clamp(1, 8);
+    if threads == 1 {
+        return scan(from, to);
+    }
+    // Cut on piece boundaries, so that every thread sees whole pieces (`Vice-Tay 21ec811`).
+    let cut = |i: usize| {
+        if i == threads {
+            return to;
+        }
+        let at = from + (to - from) / threads * i;
+        at.saturating_sub((start + at) % PIECE).max(from)
+    };
+    let scan = &scan;
+    std::thread::scope(|s| {
+        let parts: Vec<_> = (0..threads)
+            .map(|i| {
+                let (a, b) = (cut(i), cut(i + 1));
+                s.spawn(move || scan(a, b))
+            })
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| match part.join() {
+                Ok(found) => found,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    })
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -2641,6 +2694,20 @@ impl Shadow {
     /// Whether this buffer is directly mapped over title memory (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
+    }
+
+    /// Whether `self.buffer` can serve as a D3D12 `CopyBufferRegion` destination
+    /// (true for `in_place`, `card`, `tiled`, or `GPU_UPLOAD` heaps; false for classic
+    /// `D3D12_HEAP_TYPE_UPLOAD` fallback buffers).
+    pub(crate) fn gpu_copy_dst(&self) -> bool {
+        if self.place.is_some() || self.card.is_some() || self.tiled.is_some() {
+            return true;
+        }
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD};
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: `self.buffer` is a live committed D3D12 buffer resource.
+        unsafe { self.buffer.GetHeapProperties(Some(&mut props), None) }.is_ok()
+            && props.Type != D3D12_HEAP_TYPE_UPLOAD
     }
 
     /// Offset of a title address from the buffer's start.
@@ -3086,51 +3153,8 @@ impl Shadow {
         if let Some(tiled) = &self.tiled {
             return tiled.differing(self.start as usize, from, to, before);
         }
-        let (start, data) = (self.start as usize, self.data as usize);
-        let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
-            let mut found = Vec::new();
-            let mut at = a;
-            while at < b {
-                let n = (PIECE - (start + at) % PIECE).min(b - at);
-                // SAFETY: inside the mapping, which nothing writes while a
-                // submission's results are compared.
-                let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
-                if host != &before[at - from..at - from + n] {
-                    found.push((at, n));
-                }
-                at += n;
-            }
-            found
-        };
-        const PER_THREAD: usize = 16 << 20;
-        let threads = ((to - from) / PER_THREAD).clamp(1, 8);
-        if threads == 1 {
-            return scan(from, to);
-        }
-        // Cut on piece boundaries, so that every thread sees whole pieces.
-        let cut = |i: usize| {
-            if i == threads {
-                return to;
-            }
-            let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
-        };
-        let scan = &scan;
-        std::thread::scope(|s| {
-            let parts: Vec<_> = (0..threads)
-                .map(|i| {
-                    let (a, b) = (cut(i), cut(i + 1));
-                    s.spawn(move || scan(a, b))
-                })
-                .collect();
-            parts
-                .into_iter()
-                .flat_map(|part| match part.join() {
-                    Ok(found) => found,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                })
-                .collect()
-        })
+        // SAFETY: `[data + from .. data + to)` lies inside `self`'s mapping.
+        unsafe { differing_raw(self.start as usize, self.data, from, to, before) }
     }
 
     /// After [`Shadow::copy_back`] of a submission's ranges: every submitted
@@ -5186,6 +5210,29 @@ mod card_merge_tests {
         super::bump_epoch();
         let e1 = super::epoch();
         assert!(e1 > e0);
+    }
+
+    #[test]
+    fn differing_unaligned_start_keeps_first_partial_piece() {
+        const LEN: usize = 32 << 20;
+        const START: usize = 0x1234_5000;
+        let before = vec![0u8; LEN];
+        let mut data = before.clone();
+        // Change inside the very first unaligned partial piece and in the 2nd chunk.
+        data[0] = 0xAA;
+        data[super::PIECE - 0x5000 - 1] = 0xBB;
+        data[20 << 20] = 0xCC;
+
+        // SAFETY: `data` is owned and valid for `LEN` bytes.
+        let found = unsafe { super::differing_raw(START, data.as_ptr(), 0, LEN, &before) };
+        assert!(
+            found.iter().any(|&(off, n)| (off..off + n).contains(&0)),
+            "first unaligned byte must be detected in parallel differing"
+        );
+        assert!(
+            found.iter().any(|&(off, n)| (off..off + n).contains(&(20 << 20))),
+            "second chunk byte must be detected"
+        );
     }
 }
 

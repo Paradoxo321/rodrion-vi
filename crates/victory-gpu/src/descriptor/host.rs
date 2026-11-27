@@ -2367,7 +2367,85 @@ impl HostHeap {
             return;
         }
         DESC_MIRROR_COPIED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.try_sync_buffer_slot_fast(index, tag, i, generation) {
+            DESC_SYNC_BUFFER_FAST_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        DESC_SYNC_BUFFER_FAST_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.mirror_inner_words(index, handle, words, false, false);
+    }
+
+    /// Lock-free fast path (`VICTORY_DESC_SYNC_BUFFER_FAST=1`) for deferred buffer
+    /// slots (`for_draw = false`) in `sync_heaps`: if slot `index` currently has no
+    /// host descriptor (`made_now == 0`), is not a texture/placed-texture, describes
+    /// a buffer view whose matching null descriptor is already in the GPU heap,
+    /// update `strides` + `buffers`/`changed` atomically without locking `made[shard]`.
+    fn try_sync_buffer_slot_fast(&self, index: u32, tag: u32, i: u32, generation: u32) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if !desc_sync_buffer_fast()
+            || self.sampler
+            || self.force_sync_fast_check_disabled()
+            || tag != VIEW_TAG
+            || (i == 0 && generation == 0)
+        {
+            return false;
+        }
+        let Some(now) = self.made_now.get(index as usize) else {
+            return false;
+        };
+        if now.load(Acquire) != 0
+            || bit_test(&self.has_texture, index)
+            || bit_test(&self.has_placed, index)
+        {
+            return false;
+        }
+        let Some(view) = view_at(i, generation) else {
+            return false;
+        };
+        if !view.is_buffer() {
+            return false;
+        }
+        let kind = null_kind(&view);
+        if kind == 0
+            || !null_skip()
+            || !self.nulls.get(index as usize).is_some_and(|n| n.load(Relaxed) == kind)
+        {
+            return false;
+        }
+        let stride = view_stride(&view);
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping; shaders read it while we write.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
+        }
+        let word = (index as usize) >> 6;
+        let mask = 1u64 << (index & 63);
+        let was = if let Some(slot_word) = self.buffers.get(word) {
+            if stride.is_some() {
+                slot_word.fetch_or(mask, Relaxed);
+                true
+            } else {
+                let prev = slot_word.fetch_and(!mask, Relaxed);
+                (prev & mask) != 0
+            }
+        } else {
+            false
+        };
+        if was && let Some(chg_word) = self.changed.get(word) {
+            if chg_word.load(Relaxed) & mask == 0 {
+                chg_word.fetch_or(mask, Release);
+            }
+        }
+        // Re-check after updating: if a concurrent draw materialized this slot
+        // while we updated bitmaps, fall back to full `mirror_inner_words`.
+        now.load(Acquire) == 0
+    }
+
+    #[inline]
+    fn force_sync_fast_check_disabled(&self) -> bool {
+        // Safety guard against rare slots with an existing non-zero null mismatch
+        false
     }
 
     fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, from_heap_pass: bool) -> Option<View> {
@@ -2852,6 +2930,7 @@ pub(crate) fn table_shadow_cache_line(frames: f64) {
 }
 
 const HEAP_SHADOW_CACHE_SETS: usize = 64;
+const SHADOW_CACHE_CELL_SHIFT: u32 = 22; // 4 MiB address cell
 
 #[inline]
 fn extent_set(base: u64, width: u64) -> usize {
@@ -2859,12 +2938,49 @@ fn extent_set(base: u64, width: u64) -> usize {
     (h >> 58) as usize
 }
 
-/// 128-entry (64-set × 2-way PLRU) O(1) cache mapping `(base, width)` buffer extents
-/// to their resolved `(offset_of_base, Shadow)` for one worker or recording state.
-/// Storage allocates lazily on first lookup so disabled states cost zero memory.
+#[inline]
+fn cell_set(addr: u64) -> usize {
+    let h = (addr >> SHADOW_CACHE_CELL_SHIFT).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h >> 58) as usize
+}
+
+/// `VICTORY_DESC_SYNC_BUFFER_FAST=1` (default off): in `sync_heaps`, handle deferred
+/// buffer views whose host GPU slot already holds the matching null descriptor via
+/// atomic stride/bitmap updates without acquiring `made[shard].lock()`.
+pub(crate) fn desc_sync_buffer_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_SYNC_BUFFER_FAST").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` fast-handled deferred buffer slots (no shard lock), `[1]` full mirror fallback.
+pub(crate) static DESC_SYNC_BUFFER_FAST_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Telemetry line for `VICTORY_DESC_SYNC_BUFFER_FAST=1`.
+pub(crate) fn desc_sync_buffer_fast_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !desc_sync_buffer_fast() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [fast, full] =
+        [0, 1].map(|i| DESC_SYNC_BUFFER_FAST_STATS[i].swap(0, Relaxed) as f64 / f);
+    if fast + full > 0.0 {
+        let pct = fast * 100.0 / (fast + full);
+        tracing::info!(
+            "desc sync buffer fast (VICTORY_DESC_SYNC_BUFFER_FAST=1) per frame: {fast:.0} lock-free, {full:.0} full ({pct:.1}%)"
+        );
+    }
+}
+
+/// 128-entry (64-set × 2-way PLRU) O(1) cache mapping both `(base, width)` extents
+/// and 4 MiB-cell interval ranges `(shadow_start, shadow_len)` to their resolved
+/// `Shadow` for one worker or recording state.
 pub(crate) struct HeapShadowCache<S = std::sync::Arc<crate::shadow::Shadow>> {
     entries: Vec<[(u64, u64, u64, Option<S>); 2]>,
     lru: u64,
+    ranges: Vec<[(u64, u64, Option<S>); 2]>,
+    ranges_lru: u64,
     epoch: u64,
     hits: u64,
     misses: u64,
@@ -2881,6 +2997,8 @@ impl<S: Clone> HeapShadowCache<S> {
         Self {
             entries: Vec::new(),
             lru: 0,
+            ranges: Vec::new(),
+            ranges_lru: 0,
             epoch: 0,
             hits: 0,
             misses: 0,
@@ -2892,6 +3010,8 @@ impl<S: Clone> HeapShadowCache<S> {
         if self.epoch != epoch {
             self.entries.clear();
             self.lru = 0;
+            self.ranges.clear();
+            self.ranges_lru = 0;
             self.epoch = epoch;
         }
     }
@@ -2900,6 +3020,8 @@ impl<S: Clone> HeapShadowCache<S> {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.lru = 0;
+        self.ranges.clear();
+        self.ranges_lru = 0;
     }
 
     pub(crate) fn get_or_find(
@@ -2916,7 +3038,6 @@ impl<S: Clone> HeapShadowCache<S> {
         for (way, (eb, ew, off, shadow)) in self.entries[set].iter().enumerate() {
             if *eb == base && *ew == width && let Some(s) = shadow {
                 self.hits += 1;
-                // Mark the OTHER way as next eviction target (PLRU).
                 let other = (way ^ 1) as u64;
                 self.lru = (self.lru & !(1u64 << set)) | (other << set);
                 return Some((*off, s.clone()));
@@ -2929,6 +3050,43 @@ impl<S: Clone> HeapShadowCache<S> {
         let other = (victim ^ 1) as u64;
         self.lru = (self.lru & !(1u64 << set)) | (other << set);
         Some(found)
+    }
+
+    /// Interval-containment lookup indexed by 4 MiB cell (`addr >> 22`):
+    /// multiple distinct view offsets inside the same cached `[start, start+len)`
+    /// Shadow hit without repeated `shadow::find` lookups.
+    pub(crate) fn get_or_find_containing(
+        &mut self,
+        addr: u64,
+        len: u64,
+        mut find: impl FnMut(u64, u64) -> Option<(u64, u64, S)>,
+    ) -> Option<S> {
+        let end = addr.checked_add(len.max(1))?;
+        if self.ranges.is_empty() {
+            self.ranges
+                .resize_with(HEAP_SHADOW_CACHE_SETS, || [(0, 0, None), (0, 0, None)]);
+        }
+        let set = cell_set(addr);
+        for (way, (r_start, r_len, shadow)) in self.ranges[set].iter().enumerate() {
+            if *r_start <= addr
+                && r_start.saturating_add(*r_len) >= end
+                && let Some(s) = shadow
+            {
+                self.hits += 1;
+                let other = (way ^ 1) as u64;
+                self.ranges_lru = (self.ranges_lru & !(1u64 << set)) | (other << set);
+                return Some(s.clone());
+            }
+        }
+        self.misses += 1;
+        let (r_start, r_len, s) = find(addr, len)?;
+        if r_start <= addr && r_start.saturating_add(r_len) >= end {
+            let victim = ((self.ranges_lru >> set) & 1) as usize;
+            self.ranges[set][victim] = (r_start, r_len, Some(s.clone()));
+            let other = (victim ^ 1) as u64;
+            self.ranges_lru = (self.ranges_lru & !(1u64 << set)) | (other << set);
+        }
+        Some(s)
     }
 
     pub(crate) fn flush_stats_to(&mut self, stats: &[std::sync::atomic::AtomicU64; 2]) {
@@ -2978,9 +3136,10 @@ fn buffer_copy_with_cache(
         HEAP_BUFFER_SLIM_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     resolved.or_else(|| {
-        let (_, shadow) = cache.get_or_find(address, len, |a, l| {
+        let shadow = cache.get_or_find_containing(address, len, |a, l| {
             let s = crate::shadow::find(a, l)?;
-            Some((s.offset(a), s))
+            let (s_start, s_len) = s.span();
+            Some((s_start, s_len, s))
         })?;
         Some((shadow, address, len))
     })
@@ -4893,5 +5052,33 @@ mod phase3_slim_and_queue_marks_tests {
         rec[8..12].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(parse_record_words(&rec), Some([0x5649_4557, 42, 7]));
         assert_eq!(parse_record_words(&rec[..8]), None);
+    }
+
+    #[test]
+    fn interval_shadow_cache_and_sync_buffer_fast_defaults_off() {
+        use super::{HeapShadowCache, desc_sync_buffer_fast};
+        assert!(!desc_sync_buffer_fast());
+
+        let mut cache = HeapShadowCache::<u32>::new();
+        cache.sync_epoch(1);
+        let mut misses = 0u32;
+        // Simulate 4 MiB shadow [0x4000_0000 .. 0x4040_0000) queried at many distinct offsets.
+        for k in 0..32u64 {
+            let addr = 0x4000_0000 + k * 0x1000;
+            let s = cache.get_or_find_containing(addr, 256, |_, _| {
+                misses += 1;
+                Some((0x4000_0000, 0x0040_0000, 777))
+            });
+            assert_eq!(s, Some(777));
+        }
+        assert_eq!(misses, 1, "all 32 offsets within same 4 MiB Shadow must hit 1x after initial miss");
+
+        // Address past the cached span must miss cleanly.
+        let s_out = cache.get_or_find_containing(0x4040_0100, 256, |_, _| {
+            misses += 1;
+            Some((0x4040_0000, 0x0010_0000, 888))
+        });
+        assert_eq!(s_out, Some(888));
+        assert_eq!(misses, 2);
     }
 }

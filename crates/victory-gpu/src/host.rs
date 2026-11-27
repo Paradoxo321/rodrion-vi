@@ -64,6 +64,9 @@ pub(crate) struct Host {
     /// (`D3D12_FEATURE_DATA_D3D12_OPTIONS16::GPUUploadHeapSupported`) and
     /// `VICTORY_REBAR` is not disabled.
     gpu_upload: bool,
+    /// Idle readback buffers (`(capacity_bytes, buffer)`) recycled on `HostList::reset`
+    /// when `VICTORY_READBACK_POOL=1`.
+    readback_pool: Mutex<(Vec<(u64, ID3D12Resource)>, u64)>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -718,6 +721,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             gpu_upload,
+            readback_pool: Mutex::default(),
         })
     }
 }
@@ -897,6 +901,8 @@ pub(crate) struct HostList {
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
     /// Mesh arguments being clamped together in this recording (`shadowdog00 31634e42`).
     mesh_batch: Mutex<Option<crate::indirect::MeshBatch>>,
+    /// Whether this list called `begin_command` (draws/dispatches reading descriptors).
+    used_descriptors: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2917,6 +2923,54 @@ fn inplace_only_fence_for_steps(
     Some(need)
 }
 
+/// `VICTORY_SYNC_HEAPS_SMART=1` (default off): skip `descriptor::sync_heaps()` on
+/// submissions whose lists recorded no draw/dispatch commands (`used_descriptors == false`).
+pub(crate) fn sync_heaps_smart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_HEAPS_SMART").is_some_and(|v| v == "1"))
+}
+
+static SYNC_HEAPS_SMART_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_READBACK_POOL=1` (default off): pool and reuse `READBACK` buffers across
+/// `texback` and submit-time GPU offload instead of `CreateCommittedResource` per use.
+pub(crate) fn readback_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_POOL").is_some_and(|v| v == "1"))
+}
+
+const READBACK_POOL_MAX_BYTES: u64 = 64 << 20;
+static READBACK_POOL_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn pick_pooled_readback_idx<T>(pool: &[(u64, T)], needed: u64) -> Option<usize> {
+    let needed = needed.max(1);
+    let max_cap = needed.saturating_mul(2).max(needed.saturating_add(4096));
+    pool.iter()
+        .enumerate()
+        .filter(|(_, (cap, _))| *cap >= needed && *cap <= max_cap)
+        .min_by_key(|(_, (cap, _))| *cap)
+        .map(|(i, _)| i)
+}
+
+/// `VICTORY_CARD_STEPS_INPLACE=1` (default off): offload `Step::Copy` reads from
+/// in-place shader writes to GPU `CopyBufferRegion` (`<= 256 KiB`) WITHOUT adding
+/// `Step::GpuWrite` or `Step::Refresh` onto non-in-place destinations (eliminates
+/// the ~22 ms `WHY_READ` fence stall without triggering snapshot/compare bloat).
+pub(crate) fn card_steps_inplace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_INPLACE").is_some_and(|v| v == "1"))
+}
+
+static CARD_STEPS_INPLACE_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[inline]
+fn should_emit_legacy_s2s_gpu_write(in_place_only: bool) -> bool {
+    !in_place_only
+}
+
 fn inplace_only_fence_for_runs(line: &Line, runs: &[&HostList]) -> Option<u64> {
     let mut non_inplace_back: Vec<(usize, usize)> = line.in_hand_non_inplace.clone();
     let mut non_inplace_rb: Vec<(usize, usize)> = Vec::new();
@@ -4141,6 +4195,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 coming: Mutex::default(),
                 mesh_batch: Mutex::default(),
+                used_descriptors: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -5566,11 +5621,10 @@ impl Host {
         working(was_working);
     }
 
-    /// Submit-time offload (`VICTORY_COPY_ON_GPU_INFLIGHT=1`): converts `Step::Copy`
-    /// steps reading in-flight shader-written buffers (`LINE.written`) into GPU-side
-    /// `CopyBufferRegion` -> `READBACK` copies inside each list's prelude when safe,
-    /// avoiding a blocking `WHY_READ` settle.
-    fn offload_in_flight_copies(&self, runs: &[&HostList], max_len: usize) -> usize {
+    /// Submit-time offload (`VICTORY_COPY_ON_GPU_INFLIGHT=1` or `VICTORY_CARD_STEPS_INPLACE=1`):
+    /// converts `Step::Copy` steps reading in-flight shader-written buffers (`LINE.written`) into GPU-side
+    /// `CopyBufferRegion` inside each list's prelude when safe, avoiding a blocking `WHY_READ` settle.
+    fn offload_in_flight_copies(&self, runs: &[&HostList], max_len: usize, in_place_only: bool) -> usize {
         use std::sync::Arc;
         use std::sync::atomic::Ordering::Relaxed;
         let (written, flight_backs, linear_rb_written, settling) = {
@@ -5637,6 +5691,9 @@ impl Host {
                 }
             }
             let shadow = found?;
+            if in_place_only && !shadow.in_place() {
+                return None;
+            }
             let (s_start, s_len) = shadow.span();
             if s_start <= src as u64 && s_start.saturating_add(s_len) >= src_end as u64 {
                 Some((Arc::as_ptr(shadow) as usize, shadow.buffer.as_raw() as usize, shadow.clone()))
@@ -5656,6 +5713,9 @@ impl Host {
             .collect();
         let find_dst = |dst: usize, len: usize| -> Option<(usize, usize, Arc<crate::shadow::Shadow>)> {
             let shadow = crate::shadow::find_existing(dst as u64, len as u64)?;
+            if in_place_only && !shadow.gpu_copy_dst() {
+                return None;
+            }
             let (s_start, s_len) = shadow.span();
             let dst_end = dst.saturating_add(len);
             if s_start <= dst as u64 && s_start.saturating_add(s_len) >= dst_end as u64 {
@@ -5704,7 +5764,7 @@ impl Host {
             };
             match target {
                 OffloadTarget::Readback => {
-                    let Some(rb) = self.read_back_buffer(len as u64) else {
+                    let Some((_, rb)) = self.acquire_readback(len as u64) else {
                         continue;
                     };
                     let mut deferred = runs[list_idx].deferred();
@@ -5718,9 +5778,23 @@ impl Host {
                     let src_off = src_shadow.offset(src as u64);
                     deferred.gpu_readback_copies.push((src_shadow, src_off, rb.clone(), len as u64));
                     deferred.backs.push((rb, dst, [len, 1, len]));
-                    crate::list::COPY_ON_GPU_SUBMIT_STATS[0].fetch_add(1, Relaxed);
+                    if in_place_only {
+                        CARD_STEPS_INPLACE_STATS[1].fetch_add(1, Relaxed);
+                        CARD_STEPS_INPLACE_STATS[2].fetch_add(len as u64, Relaxed);
+                    } else {
+                        crate::list::COPY_ON_GPU_SUBMIT_STATS[0].fetch_add(1, Relaxed);
+                    }
                 }
                 OffloadTarget::ShadowToShadow(dst_shadow) => {
+                    let in_place_dst = dst_shadow.in_place();
+                    let rb_for_ram = if in_place_only && !in_place_dst {
+                        let Some((_, rb)) = self.acquire_readback(len as u64) else {
+                            continue;
+                        };
+                        Some(rb)
+                    } else {
+                        None
+                    };
                     let mut deferred = runs[list_idx].deferred();
                     let Some(&Step::Copy(d2, s2, l2)) = deferred.copies.get(step_idx) else {
                         continue;
@@ -5730,13 +5804,34 @@ impl Host {
                     }
                     let src_off = src_shadow.offset(src as u64);
                     let dst_off = dst_shadow.offset(dst as u64);
-                    let in_place_dst = dst_shadow.in_place();
-                    deferred.copies[step_idx] = Step::GpuWrite(dst_shadow.clone(), dst, len);
-                    if !in_place_dst {
-                        deferred.copies.insert(step_idx, Step::Refresh(dst_shadow.clone(), dst, len));
+                    if !should_emit_legacy_s2s_gpu_write(in_place_only) {
+                        // Zero-bloat `VICTORY_CARD_STEPS_INPLACE=1`: update `dst_shadow.buffer` on GPU
+                        // in prelude (after `card.sync_list`) and land RAM via readback when `!in_place_dst`,
+                        // never emitting `Step::GpuWrite`/`Step::Refresh`.
+                        deferred.copies.remove(step_idx);
+                        deferred.gpu_s2s_copies.push((
+                            src_shadow.clone(),
+                            src_off,
+                            dst_shadow,
+                            dst_off,
+                            len as u64,
+                        ));
+                        if let Some(rb) = rb_for_ram {
+                            deferred.gpu_readback_copies.push((src_shadow, src_off, rb.clone(), len as u64));
+                            deferred.backs.push((rb, dst, [len, 1, len]));
+                            CARD_STEPS_INPLACE_STATS[1].fetch_add(1, Relaxed);
+                        } else {
+                            CARD_STEPS_INPLACE_STATS[0].fetch_add(1, Relaxed);
+                        }
+                        CARD_STEPS_INPLACE_STATS[2].fetch_add(len as u64, Relaxed);
+                    } else {
+                        deferred.copies[step_idx] = Step::GpuWrite(dst_shadow.clone(), dst, len);
+                        if !in_place_dst {
+                            deferred.copies.insert(step_idx, Step::Refresh(dst_shadow.clone(), dst, len));
+                        }
+                        deferred.gpu_s2s_copies.push((src_shadow, src_off, dst_shadow, dst_off, len as u64));
+                        crate::list::COPY_ON_GPU_SUBMIT_STATS[1].fetch_add(1, Relaxed);
                     }
-                    deferred.gpu_s2s_copies.push((src_shadow, src_off, dst_shadow, dst_off, len as u64));
-                    crate::list::COPY_ON_GPU_SUBMIT_STATS[1].fetch_add(1, Relaxed);
                 }
             }
             applied += 1;
@@ -5770,13 +5865,17 @@ impl Host {
         } else {
             let submit_offload_on = crate::list::copy_on_gpu_submit();
             let inflight_on = crate::list::copy_on_gpu_inflight();
-            let offloaded = if inflight_on || submit_offload_on {
+            let card_ip = card_steps_inplace();
+            let in_place_only = card_ip && !inflight_on && !submit_offload_on;
+            let offloaded = if inflight_on || submit_offload_on || card_ip {
                 let max_len = if inflight_on {
                     4 << 20
-                } else {
+                } else if submit_offload_on {
                     crate::list::copy_on_gpu_submit_max_bytes()
+                } else {
+                    256 << 10
                 };
-                self.offload_in_flight_copies(runs, max_len)
+                self.offload_in_flight_copies(runs, max_len, in_place_only)
             } else {
                 0
             };
@@ -5833,12 +5932,21 @@ impl Host {
                     self.settle(&mut submitted, why);
                 }
             } else if offloaded > 0 {
-                crate::list::COPY_ON_GPU_SUBMIT_STATS[4].fetch_add(1, Ordering::Relaxed);
+                if in_place_only {
+                    CARD_STEPS_INPLACE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    crate::list::COPY_ON_GPU_SUBMIT_STATS[4].fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
-        crate::descriptor::sync_heaps();
+        if !sync_heaps_smart() || runs.iter().any(|l| l.used_descriptors()) {
+            SYNC_HEAPS_SMART_STATS[1].fetch_add(1, Ordering::Relaxed);
+            crate::descriptor::sync_heaps();
+        } else {
+            SYNC_HEAPS_SMART_STATS[0].fetch_add(1, Ordering::Relaxed);
+        }
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6464,7 +6572,23 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        *self.deferred() = Deferred::default();
+        self.used_descriptors.store(false, Ordering::Relaxed);
+        {
+            let mut d = self.deferred();
+            let backs = std::mem::take(&mut d.backs);
+            let tbacks = std::mem::take(&mut d.texture_backs);
+            *d = Deferred::default();
+            drop(d);
+            if readback_pool_on() && (!backs.is_empty() || !tbacks.is_empty()) && let Some(h) = host() {
+                for (buf, _, _) in backs {
+                    h.recycle_readback_buf(buf);
+                }
+                for tb in tbacks {
+                    let (cap, buf) = tb.into_buffer();
+                    h.recycle_readback(cap, buf);
+                }
+            }
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6803,7 +6927,12 @@ impl HostList {
     /// The uses of host copies that follow belong to a new command (draw,
     /// dispatch, argument clamp): see [`BufferStates`].
     pub(crate) fn begin_command(&self) {
+        self.used_descriptors.store(true, Ordering::Relaxed);
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).next_command();
+    }
+
+    pub(crate) fn used_descriptors(&self) -> bool {
+        self.used_descriptors.load(Ordering::Relaxed)
     }
 
     /// Moves a host copy of title memory to `wanted` ([`BUFFER_READ`] or
@@ -8117,6 +8246,44 @@ impl Host {
         &self.queue
     }
 
+    /// Acquires a `READBACK` buffer of at least `size` bytes, reusing an idle pooled
+    /// buffer when `VICTORY_READBACK_POOL=1`. Returns `(capacity, resource)`.
+    pub(crate) fn acquire_readback(&self, size: u64) -> Option<(u64, ID3D12Resource)> {
+        let cap = size.max(1);
+        if readback_pool_on() {
+            let mut pool = self.readback_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = pick_pooled_readback_idx(&pool.0, cap) {
+                let (buf_cap, buf) = pool.0.swap_remove(idx);
+                pool.1 = pool.1.saturating_sub(buf_cap);
+                READBACK_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+                return Some((buf_cap, buf));
+            }
+        }
+        let buf = self.read_back_buffer(cap)?;
+        READBACK_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+        Some((cap, buf))
+    }
+
+    pub(crate) fn recycle_readback(&self, cap: u64, buf: ID3D12Resource) {
+        if !readback_pool_on() || crate::descriptor::host::device_removed().is_some() {
+            return;
+        }
+        let mut pool = self.readback_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.1.saturating_add(cap) <= READBACK_POOL_MAX_BYTES {
+            pool.1 += cap;
+            pool.0.push((cap, buf));
+        }
+    }
+
+    pub(crate) fn recycle_readback_buf(&self, buf: ID3D12Resource) {
+        if !readback_pool_on() || crate::descriptor::host::device_removed().is_some() {
+            return;
+        }
+        // SAFETY: live readback buffer resource.
+        let cap = unsafe { buf.GetDesc() }.Width;
+        self.recycle_readback(cap, buf);
+    }
+
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
@@ -8640,6 +8807,17 @@ impl Meter {
                     slots as f64 / frames
                 );
             }
+            let [plan_us, mir_us, sh_us, rng_us] =
+                [0, 1, 2, 3].map(|i| crate::draw::HEAP_PASS_BREAKDOWN_US[i].swap(0, Ordering::Relaxed));
+            if plan_us + mir_us + sh_us + rng_us > 0 {
+                tracing::info!(
+                    "heap_buffer_pass breakdown per frame: plan {:.2} ms, mirror {:.2} ms (worker sum), shadow {:.2} ms (worker sum), ranges {:.2} ms",
+                    plan_us as f64 / 1e3 / frames,
+                    mir_us as f64 / 1e3 / frames,
+                    sh_us as f64 / 1e3 / frames,
+                    rng_us as f64 / 1e3 / frames,
+                );
+            }
         }
         crate::draw::table_memo_line(frames);
         crate::shadow::exact_line(frames);
@@ -8654,10 +8832,20 @@ impl Meter {
             }
         }
         crate::descriptor::sync_line(frames);
+        if sync_heaps_smart() {
+            let [skip, ran] =
+                [0, 1].map(|i| SYNC_HEAPS_SMART_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if skip + ran > 0.0 {
+                tracing::info!(
+                    "sync_heaps smart dispatch (VICTORY_SYNC_HEAPS_SMART=1) per frame: {skip:.1} skipped (no draws), {ran:.1} ran"
+                );
+            }
+        }
         crate::descriptor::host::heap_buffer_slim_line(frames);
         crate::descriptor::host::heap_shadow_cache_line(frames);
         crate::descriptor::host::table_shadow_cache_line(frames);
         crate::descriptor::host::desc_mirror_copied_line(frames);
+        crate::descriptor::host::desc_sync_buffer_fast_line(frames);
         crate::descriptor::host::queue_marks_line(frames);
         inplace_fast_ready_line(frames);
         crate::pipeline::samplers_line();
@@ -8672,6 +8860,27 @@ impl Meter {
             }
         }
         crate::watch::fast_stats_line(frames);
+        crate::watch::watch_coalesce_line(frames);
+        if readback_pool_on() {
+            let [reused, created] =
+                [0, 1].map(|i| READBACK_POOL_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if reused + created > 0.0 {
+                let pct = reused * 100.0 / (reused + created);
+                tracing::info!(
+                    "readback pool (VICTORY_READBACK_POOL=1) per frame: {reused:.1} reused, {created:.1} created ({pct:.1}%)"
+                );
+            }
+        }
+        if card_steps_inplace() {
+            let [ip_ip, ip_sh, bytes, avoids] =
+                [0, 1, 2, 3].map(|i| CARD_STEPS_INPLACE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if ip_ip + ip_sh + avoids > 0.0 {
+                tracing::info!(
+                    "in-place GPU card steps (VICTORY_CARD_STEPS_INPLACE=1) per frame: {ip_ip:.1} ip->ip, {ip_sh:.1} ip->shadow+rb ({:.1} KiB), {avoids:.1} WHY_READ avoids",
+                    bytes / 1024.0,
+                );
+            }
+        }
         crate::tiled::fast_sync_line(frames);
         {
             let [sc, kept, flushed, tex_kept] =
@@ -10227,6 +10436,22 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // 3. Copy touching non-in-place range -> returns None to fall back to `relay_wait`.
         let steps_non_ip = [Step::Copy(0xa_0000_0000, non_ip + 64, 128)];
         assert_eq!(inplace_only_fence_for_steps(&non_inplace, &in_flight_inplace, &steps_non_ip), None);
+    }
+
+    #[test]
+    fn v2_flags_default_off_and_readback_pool_selects_best_fit() {
+        assert!(!super::sync_heaps_smart());
+        assert!(!super::readback_pool_on());
+        assert!(!super::card_steps_inplace());
+        assert!(super::should_emit_legacy_s2s_gpu_write(false));
+        assert!(!super::should_emit_legacy_s2s_gpu_write(true));
+
+        let entries = vec![(4096u64, 0u32), (65536, 1), (32768, 2), (20480, 3)];
+        assert_eq!(super::pick_pooled_readback_idx(&entries, 20480), Some(3));
+        assert_eq!(super::pick_pooled_readback_idx(&entries, 24000), Some(2));
+        // > 2x + > 4 KiB floor must not reuse an oversized buffer for tiny reads.
+        assert_eq!(super::pick_pooled_readback_idx(&entries, 1024), Some(0));
+        assert_eq!(super::pick_pooled_readback_idx(&[(65536u64, 1u32)], 1024), None);
     }
 
     #[test]

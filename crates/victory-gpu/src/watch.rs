@@ -309,6 +309,71 @@ pub(crate) fn guard_absent_fast() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_ABSENT_FAST").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_WATCH_COALESCE_VIEWS=1` (default off): coalesce view-memory ranges
+/// inside `ask_once` (and run `guard()` outside `JOURNAL.write()`), plus allow
+/// `guard()`'s fast clean-check to accept `g.absent` holes when `guard_absent_fast` is on.
+pub(crate) fn watch_coalesce_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_COALESCE_VIEWS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_ASK_QUIET_COALESCE=1` (default off): sort and coalesce uncovered
+/// non-view ranges (such as `partial` 1 MiB blocks) inside `ask_once_quiet` via
+/// `ask_run` instead of calling `GetWriteWatch` range-by-range.
+pub(crate) fn ask_quiet_coalesce() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_QUIET_COALESCE").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` input view ranges in `ask_once`, `[1]` coalesced `guard()` calls,
+/// `[2]` fast clean+absent hits inside `guard()`, `[3]` partial non-view ranges coalesced.
+pub(crate) static WATCH_COALESCE_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn watch_coalesce_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !watch_coalesce_views() && !ask_quiet_coalesce() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [in_v, out_v, guard_abs, part_coal] =
+        [0, 1, 2, 3].map(|i| WATCH_COALESCE_STATS[i].swap(0, Relaxed) as f64 / f);
+    if in_v + out_v + guard_abs + part_coal > 0.0 {
+        tracing::info!(
+            "watch coalesce (VIEWS={}, QUIET_COALESCE={}) per frame: view {in_v:.0}->{out_v:.0} guards ({guard_abs:.0} clean+absent fast), {part_coal:.0} quiet-partial coalesced",
+            u8::from(watch_coalesce_views()),
+            u8::from(ask_quiet_coalesce()),
+        );
+    }
+}
+
+/// Sorts and merges page intervals `(first, last)` whose gap is `<= max_gap_pages`
+/// and whose merged span is `<= max_span_pages`.
+fn coalesce_page_spans(
+    mut spans: Vec<(usize, usize)>,
+    max_gap_pages: usize,
+    max_span_pages: usize,
+) -> Vec<(usize, usize)> {
+    spans.retain(|&(a, b)| a < b);
+    if spans.len() < 2 {
+        return spans;
+    }
+    spans.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some((pa, pb))
+                if a <= pb.saturating_add(max_gap_pages)
+                    && b.max(*pb).saturating_sub(*pa) <= max_span_pages =>
+            {
+                *pb = (*pb).max(b);
+            }
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// Shared-read fast check for clean (and optionally known-absent) guarded view memory
 /// `[first, last)` (64 KiB pages).
 fn try_clean_view_read_ex(
@@ -622,6 +687,8 @@ fn ask_once_quiet(ranges: &[(usize, usize)], keep: u64, views: bool) {
         }
         i = k;
     }
+    let quiet_coalesce = ask_quiet_coalesce();
+    let mut partial_uncovered: Vec<(usize, usize)> = Vec::new();
     for &(start, end) in ranges {
         if start >= end {
             continue;
@@ -646,10 +713,86 @@ fn ask_once_quiet(ranges: &[(usize, usize)], keep: u64, views: bool) {
         if covered_q {
             state.told[3] += 1;
             add_range(&mut j.ahead, first, last);
-        } else if !covered(&j.ahead, first, last) && ask_kernel(j, first, last) {
-            state.told[4] += 1;
-            add_range(&mut j.ahead, first, last);
+        } else if !covered(&j.ahead, first, last) {
+            if quiet_coalesce {
+                partial_uncovered.push((first, last));
+            } else if ask_kernel(j, first, last) {
+                state.told[4] += 1;
+                add_range(&mut j.ahead, first, last);
+            }
         }
+    }
+    if quiet_coalesce && !partial_uncovered.is_empty() {
+        let count_in = partial_uncovered.len() as u64;
+        WATCH_COALESCE_STATS[3].fetch_add(count_in, std::sync::atomic::Ordering::Relaxed);
+        let merged = coalesce_page_spans(partial_uncovered, AHEAD_GAP, AHEAD_MAX);
+        if merged.len() >= 2 {
+            let mut i = 0;
+            while i < merged.len() {
+                let first = merged[i].0;
+                let mut last = merged[i].1;
+                let mut k = i + 1;
+                while k < merged.len()
+                    && merged[k].0 <= last + AHEAD_GAP
+                    && last.max(merged[k].1) - first <= AHEAD_MAX
+                {
+                    last = last.max(merged[k].1);
+                    k += 1;
+                }
+                if k - i >= 2 {
+                    ask_run(j, &merged[i..k]);
+                    state.told[3] += (k - i) as u64;
+                } else if ask_kernel(j, merged[i].0, merged[i].1) {
+                    state.told[4] += 1;
+                    add_range(&mut j.ahead, merged[i].0, merged[i].1);
+                }
+                i = k;
+            }
+        } else {
+            for (first, last) in merged {
+                if !covered(&j.ahead, first, last) && ask_kernel(j, first, last) {
+                    state.told[4] += 1;
+                    add_range(&mut j.ahead, first, last);
+                }
+            }
+        }
+    }
+    j.kept = !(j.ahead.is_empty() && j.ahead_views.is_empty());
+}
+
+fn ask_once_views_coalesced(ranges: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut view_spans: Vec<(usize, usize)> = Vec::new();
+    for &(start, end) in ranges {
+        if start < end && known_view(start) {
+            view_spans.push((start / PAGE, end.div_ceil(PAGE)));
+        }
+    }
+    if view_spans.is_empty() {
+        return;
+    }
+    WATCH_COALESCE_STATS[0].fetch_add(view_spans.len() as u64, Relaxed);
+    // Coalesce adjacent view-memory spans within 4 blocks (256 KiB), capped at 16 MiB.
+    let merged = coalesce_page_spans(view_spans, 4, 256);
+    WATCH_COALESCE_STATS[1].fetch_add(merged.len() as u64, Relaxed);
+    // Run `guard()` outside `JOURNAL.write()` so concurrent readers are never stalled.
+    let mut guarded_results: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(merged.len());
+    for (first, last) in merged {
+        if let Some(written) = guard(first * PAGE, last * PAGE) {
+            guarded_results.push((first, last, written));
+        }
+    }
+    if guarded_results.is_empty() {
+        return;
+    }
+    let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+    let now = j.ahead_asked;
+    for (first, last, written) in guarded_results {
+        for page in written {
+            whole_4k(page, now);
+            j.notes.insert_mut(page, now);
+        }
+        add_range(&mut j.ahead_views, first, last);
     }
     j.kept = !(j.ahead.is_empty() && j.ahead_views.is_empty());
 }
@@ -672,41 +815,51 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_end();
     let views = ask_views();
     let keep = quiet_frames();
+    let coalesce_v = watch_coalesce_views();
     if keep > 0 {
-        ask_once_quiet(ranges, keep, views);
+        ask_once_quiet(ranges, keep, views && !coalesce_v);
+        if coalesce_v {
+            ask_once_views_coalesced(ranges);
+        }
         return;
     }
     ask_ahead(ranges);
-    let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
-    let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.ahead_asked = j.next_asked();
-    }
-    for &(start, end) in ranges {
-        if start >= end {
-            continue;
+    {
+        let mut j_guard = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+        let j = &mut *j_guard;
+        if j.ahead.is_empty() {
+            // `ask_ahead` asked nothing (fewer than two ranges).
+            j.ahead_asked = j.next_asked();
         }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if known_view(start) {
-            if views
-                && !covered(&j.ahead_views, first, last)
-                && let Some(written) = guard(first * PAGE, last * PAGE)
-            {
-                let now = j.ahead_asked;
-                for page in written {
-                    whole_4k(page, now);
-                    j.notes.insert_mut(page, now);
-                }
-                add_range(&mut j.ahead_views, first, last);
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
             }
-            continue;
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if known_view(start) {
+                if views
+                    && !coalesce_v
+                    && !covered(&j.ahead_views, first, last)
+                    && let Some(written) = guard(first * PAGE, last * PAGE)
+                {
+                    let now = j.ahead_asked;
+                    for page in written {
+                        whole_4k(page, now);
+                        j.notes.insert_mut(page, now);
+                    }
+                    add_range(&mut j.ahead_views, first, last);
+                }
+                continue;
+            }
+            if !covered(&j.ahead, first, last) && ask_kernel(j, first, last) {
+                add_range(&mut j.ahead, first, last);
+            }
         }
-        if !covered(&j.ahead, first, last) && ask_kernel(j, first, last) {
-            add_range(&mut j.ahead, first, last);
-        }
+        j.kept = !(j.ahead.is_empty() && j.ahead_views.is_empty());
     }
-    j.kept = !(j.ahead.is_empty() && j.ahead_views.is_empty());
+    if coalesce_v {
+        ask_once_views_coalesced(ranges);
+    }
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1518,11 +1671,20 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // of the 68 ms a frame of "guards" (run 58).
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trust_absent = watch_coalesce_views() && guard_absent_fast();
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) && {
         if watch_read_fast() {
             let g = guards_shared();
             let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-            if g.clean.all_present(first, last) {
+            let fast_clean = if trust_absent {
+                g.clean.all_present_with(&g.absent, first, last)
+            } else {
+                g.clean.all_present(first, last)
+            };
+            if fast_clean {
+                if trust_absent {
+                    WATCH_COALESCE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 return Some(Vec::new());
             }
             g.protected.contains(&first) || g.absent.contains(&first)
@@ -1541,7 +1703,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let mut run: Option<usize> = None;
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // Zero-allocation fast path: nearly all queried view ranges are wholly clean.
-    if g.clean.all_present(first, last) {
+    if if trust_absent {
+        g.clean.all_present_with(&g.absent, first, last)
+    } else {
+        g.clean.all_present(first, last)
+    } {
+        if trust_absent {
+            WATCH_COALESCE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         return Some(written);
     }
     let mut uncommitted_until = first;
@@ -2930,5 +3099,18 @@ mod mapping_tests {
             h.join().expect("sharded notes thread must not panic or deadlock");
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::Acquire), 1600);
+    }
+
+    #[test]
+    fn watch_coalesce_flags_default_off_and_span_merger_groups_nearby_ranges() {
+        assert!(!super::watch_coalesce_views());
+        assert!(!super::ask_quiet_coalesce());
+
+        let spans = vec![(100, 102), (105, 108), (101, 104), (500, 510), (509, 520), (900, 900)];
+        let merged = super::coalesce_page_spans(spans, 4, 64);
+        assert_eq!(merged, vec![(100, 108), (500, 520)]);
+
+        // Calling ask_once_views_coalesced on non-view / empty ranges must complete cleanly with zero deadlock.
+        super::ask_once_views_coalesced(&[]);
     }
 }

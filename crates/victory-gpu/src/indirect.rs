@@ -607,14 +607,15 @@ fn record_gpu_clamp(
     let base_waits = crate::copystat::barrier_test() & 2 == 0 && clamp_waits();
     #[cfg(not(feature = "diagnostics"))]
     let base_waits = clamp_waits();
-    let batch_waits = clamp_batch_waits();
-    let (waits, emitted_batch) = clamp_waits_for(base_waits, grouped, batch_waits);
+    let (waits, scoped, emitted_batch) =
+        clamp_waits_for(base_waits, grouped, clamp_batch_mode());
     CLAMP_BATCH_STATS[usize::from(!grouped)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if emitted_batch {
         CLAMP_BATCH_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let uav_res = scoped.then_some(dst);
     let first = [
-        uav_barrier(),
+        uav_barrier_for(uav_res),
         transition(
             dst,
             D3D12_RESOURCE_STATE_COMMON,
@@ -622,7 +623,7 @@ fn record_gpu_clamp(
         ),
     ];
     let second = [
-        uav_barrier(),
+        uav_barrier_for(uav_res),
         transition(
             dst,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -673,26 +674,42 @@ fn clamp_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_WAITS").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_CLAMP_BATCH_WAITS=1` (default off): even with `VICTORY_CLAMP_WAITS=0`,
-/// emit UAV barriers once per grouped [`MeshBatch`] clamp (roughly tens of calls/frame
-/// instead of ~12,000), preventing GPU async argument-read overlap on complex meshes
-/// (such as stretched vehicle/boat meshes) without restoring per-draw stalls.
+/// `VICTORY_CLAMP_BATCH_WAITS=1|scoped` (default off): even with `VICTORY_CLAMP_WAITS=0`,
+/// emit UAV barriers on grouped [`MeshBatch`] clamps (`1` = global UAV barrier, `scoped` =
+/// destination-scoped UAV barrier). Off by default because ~250–400 global barriers/frame stalled
+/// the RX 6600 by ~15 ms in v1.9.0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClampBatchMode {
+    Off,
+    Global,
+    Scoped,
+}
+
+fn clamp_batch_mode() -> ClampBatchMode {
+    static MODE: std::sync::OnceLock<ClampBatchMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_CLAMP_BATCH_WAITS").ok().as_deref() {
+        Some("1") => ClampBatchMode::Global,
+        Some("scoped") => ClampBatchMode::Scoped,
+        _ => ClampBatchMode::Off,
+    })
+}
+
 pub(crate) fn clamp_batch_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_BATCH_WAITS").is_some_and(|v| v == "1"))
+    clamp_batch_mode() != ClampBatchMode::Off
 }
 
 #[inline]
-fn clamp_waits_for(base_waits: bool, grouped: bool, batch_waits: bool) -> (bool, bool) {
-    let extra = !base_waits && grouped && batch_waits;
-    (base_waits || extra, extra)
+fn clamp_waits_for(base_waits: bool, grouped: bool, mode: ClampBatchMode) -> (bool, bool, bool) {
+    let extra = !base_waits && grouped && mode != ClampBatchMode::Off;
+    let scoped = extra && mode == ClampBatchMode::Scoped;
+    (base_waits || extra, scoped, extra)
 }
 
 /// `[0]` grouped mesh batches clamped, `[1]` ungrouped clamps, `[2]` batch UAV barrier pairs emitted.
 static CLAMP_BATCH_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Telemetry line for `VICTORY_CLAMP_BATCH_WAITS=1`.
+/// Telemetry line for `VICTORY_CLAMP_BATCH_WAITS=1|scoped`.
 pub(crate) fn clamp_batch_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     if !clamp_batch_waits() {
@@ -703,19 +720,28 @@ pub(crate) fn clamp_batch_line(frames: f64) {
         [0, 1, 2].map(|i| CLAMP_BATCH_STATS[i].swap(0, Relaxed) as f64 / f);
     if batches + ungrouped > 0.0 {
         tracing::info!(
-            "indirect clamp waits (VICTORY_CLAMP_BATCH_WAITS=1, CLAMP_WAITS={}) per frame: {batches:.1} mesh batches ({barriers:.1} UAV barriers), {ungrouped:.1} ungrouped",
+            "indirect clamp waits (VICTORY_CLAMP_BATCH_WAITS={:?}, CLAMP_WAITS={}) per frame: {batches:.1} mesh batches ({barriers:.1} UAV barriers), {ungrouped:.1} ungrouped",
+            clamp_batch_mode(),
             u8::from(clamp_waits()),
         );
     }
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    uav_barrier_for(None)
+}
+
+fn uav_barrier_for(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    let raw = resource.map(|r| {
+        // SAFETY: `pResource` is borrowed for the lifetime of this barrier array passed to `ResourceBarrier`.
+        unsafe { std::mem::transmute_copy(r) }
+    });
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
+                pResource: std::mem::ManuallyDrop::new(raw),
             }),
         },
     }
@@ -2353,9 +2379,10 @@ void work() {
     #[test]
     fn clamp_batch_waits_defaults_off_and_targets_only_grouped_batches() {
         assert!(!super::clamp_batch_waits());
-        assert_eq!(super::clamp_waits_for(false, false, true), (false, false));
-        assert_eq!(super::clamp_waits_for(false, true, false), (false, false));
-        assert_eq!(super::clamp_waits_for(false, true, true), (true, true));
-        assert_eq!(super::clamp_waits_for(true, true, true), (true, false));
+        assert_eq!(super::clamp_waits_for(false, false, super::ClampBatchMode::Global), (false, false, false));
+        assert_eq!(super::clamp_waits_for(false, true, super::ClampBatchMode::Off), (false, false, false));
+        assert_eq!(super::clamp_waits_for(false, true, super::ClampBatchMode::Global), (true, false, true));
+        assert_eq!(super::clamp_waits_for(false, true, super::ClampBatchMode::Scoped), (true, true, true));
+        assert_eq!(super::clamp_waits_for(true, true, super::ClampBatchMode::Scoped), (true, false, false));
     }
 }
