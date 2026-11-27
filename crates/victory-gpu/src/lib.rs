@@ -32,6 +32,8 @@ mod ambient;
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
+pub mod fabric;
+#[cfg(windows)]
 pub mod ffx;
 pub mod fence;
 pub mod frame;

@@ -319,6 +319,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // Motor 3 (`VICTORY_MOTOR3=1`): serve large general allocations (>= 64 KiB,
+    // <= 32 MiB) directly out of native 64 MiB D3D12 COHERENT_L0 slabs so CPU
+    // and GPU share the exact same bytes zero-copy.
+    if size >= 64 * 1024 && size <= 32 * 1024 * 1024 && layout.align() <= 64 * 1024 {
+        let p = victory_gpu::fabric::alloc(size);
+        if !p.is_null() {
+            return p.cast();
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -342,6 +351,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
+        return;
+    }
+    if victory_gpu::fabric::free(address.cast()) {
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a

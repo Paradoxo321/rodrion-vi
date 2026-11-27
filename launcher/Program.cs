@@ -711,6 +711,7 @@ namespace VictoryLauncher
         private static readonly string DownloadsDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         private static readonly string RepoDir = Path.Combine(DownloadsDir, "victory-klbf-lab39");
+        private static readonly string Motor3Dir = Path.Combine(DownloadsDir, "victory-motor3");
         private static readonly string BigCheeseDir = Path.Combine(DownloadsDir, "victory-bigcheese-amd");
         private static readonly string GLeafDir = Path.Combine(DownloadsDir, "victory-gleaf6");
         private static readonly string BackupsDir = Path.Combine(DownloadsDir, "victory-backups");
@@ -718,6 +719,7 @@ namespace VictoryLauncher
         private static readonly string ConfigPath = Path.Combine(DataDir, "launcher-config.ini");
         private static readonly string DiscordIdPath = Path.Combine(DataDir, "discord_app_id.txt");
         private static readonly string Motor1Ps1 = Path.Combine(RepoDir, "run-klbf-lab39.ps1");
+        private static readonly string Motor3Ps1 = Path.Combine(Motor3Dir, "run-motor3.ps1");
         private static readonly string Motor2BigCheesePs1 = Path.Combine(BigCheeseDir, "run-bigcheese-rx6600.ps1");
         private static readonly string Motor2GLeafPs1 = Path.Combine(RepoDir, "run-gleaf-ka1qux.ps1");
         private static readonly string GameDir = Path.Combine(DownloadsDir, "GTA6.Xbox.v1.0.2.1-CYBERLEEK");
@@ -843,6 +845,21 @@ namespace VictoryLauncher
         private void DiscoverBuilds()
         {
             _m1Builds.Clear();
+            string liveM3 = Path.Combine(Motor3Dir, "target", "release", "victory.exe");
+            if (File.Exists(liveM3) && File.Exists(Motor3Ps1))
+            {
+                string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
+                _m1Builds.Add(new BuildEntry
+                {
+                    Name = "Motor 3 (v1.0.0) Zero-Copy",
+                    Meta = "MemoryFabric O(1) Radix + 64MB Slabs + Detile 128MB • " + dt,
+                    Badge = "MOTOR 3",
+                    ScriptPath = Motor3Ps1,
+                    ExePath = liveM3,
+                    IsLegacyGLeaf = false,
+                    Available = true
+                });
+            }
             string liveM1 = Path.Combine(RepoDir, "target", "release", "victory.exe");
             if (File.Exists(liveM1))
             {

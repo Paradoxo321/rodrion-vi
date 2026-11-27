@@ -9181,6 +9181,7 @@ fn log_meter_snapshot(s: MeterSnapshot) {
     crate::texture::backoff_line(frames);
     crate::wcskip::line(frames);
     crate::port_cbv::log(frames);
+    crate::fabric::line(frames);
     rec::line(frames);
     if sync_heaps_smart() {
         let [skip, ran] =

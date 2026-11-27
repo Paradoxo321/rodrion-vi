@@ -955,6 +955,10 @@ fn heap_buffer_pass(
     let whole = whole.get_or_insert_with(Default::default);
     let mut found = Vec::with_capacity(spans.len());
     for (shadow, from, to) in spans {
+        if crate::fabric::on() && shadow.is_zero_copy() {
+            crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if shadow.unwatched() {
             let key = shadow.id() as usize;
             static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

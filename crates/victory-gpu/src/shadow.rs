@@ -105,6 +105,12 @@ pub(crate) struct Shadow {
     ranged: Mutex<[(usize, usize, u64); 2]>,
     /// True once any GPU shader write has been declared on this shadow (`VICTORY_COPY_ON_GPU=1`).
     gpu_written: std::sync::atomic::AtomicBool,
+    /// Motor 3 (`VICTORY_MOTOR3=1`): true if this shadow directly wraps a
+    /// native 64 MiB D3D12 `COHERENT_L0` slab owned by `crate::fabric`.
+    fabric: bool,
+    /// Motor 3 (`VICTORY_MOTOR3=1`): non-zero slot id in `crate::fabric::PageDirectory`
+    /// for `Shadow::placed` shadows registered for O(1) lock-free lookup.
+    fabric_id: std::sync::atomic::AtomicU32,
 }
 
 /// Staging backing for a VRAM `Card` copy: either a zero-copy
@@ -2476,6 +2482,14 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        let fid = self.fabric_id.swap(0, Ordering::Relaxed);
+        if fid != 0 {
+            crate::fabric::unregister_shadow(self.start, self.len, fid);
+        }
+        if self.fabric {
+            // Never counted with the copies (`Shadow::fabric_slab`).
+            return;
+        }
         if let Some((_, _, section)) = self.place {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len, section);
@@ -2961,16 +2975,24 @@ impl Shadow {
         self.id
     }
 
-    /// Whether this buffer is directly mapped over title memory (`crate::inplace`).
+    /// Whether this buffer is directly mapped over title memory (`crate::inplace`
+    /// or Motor 3 `crate::fabric`).
     pub(crate) fn in_place(&self) -> bool {
-        self.place.is_some()
+        self.place.is_some() || self.fabric
+    }
+
+    /// True if CPU and GPU share the exact same bytes zero-copy (no copy, no
+    /// snapshot, no readback).
+    #[inline]
+    pub(crate) fn is_zero_copy(&self) -> bool {
+        self.fabric || self.place.is_some()
     }
 
     /// Whether `self.buffer` can serve as a D3D12 `CopyBufferRegion` destination
-    /// (true for `in_place`, `card`, `tiled`, or `GPU_UPLOAD` heaps; false for classic
+    /// (true for `in_place`, `fabric`, `card`, `tiled`, or `GPU_UPLOAD` heaps; false for classic
     /// `D3D12_HEAP_TYPE_UPLOAD` fallback buffers).
     pub(crate) fn gpu_copy_dst(&self) -> bool {
-        if self.place.is_some() || self.card.is_some() || self.tiled.is_some() {
+        if self.fabric || self.place.is_some() || self.card.is_some() || self.tiled.is_some() {
             return true;
         }
         use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD};
@@ -3021,9 +3043,41 @@ impl Shadow {
         shadow
     }
 
+    /// Motor 3 (`VICTORY_MOTOR3=1`): wraps a native 64 MiB D3D12 `COHERENT_L0`
+    /// slab owned by `crate::fabric`. CPU and GPU share the exact same bytes
+    /// with zero copies and zero `Step::Refresh` submissions.
+    pub(crate) fn fabric_slab(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.fabric = true;
+        shadow
+    }
+
+    /// Registers an `in_place` shadow in Motor 3's O(1) radix `PageDirectory`.
+    fn register_in_fabric(shadow: &Arc<Shadow>) {
+        if crate::fabric::on() && shadow.place.is_some() {
+            let id = crate::fabric::register_shadow(shadow.start, shadow.len, shadow);
+            if id != 0 {
+                shadow.fabric_id.store(id, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.fabric {
+            crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if crate::fabric::on() && let Some((heap, _, _)) = &self.place {
+            list.keep(&self.buffer);
+            list.keep(heap);
+            crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3058,6 +3112,8 @@ impl Shadow {
             tiled: None,
             ranged: Mutex::new([(0, 0, 0); 2]),
             gpu_written: std::sync::atomic::AtomicBool::new(false),
+            fabric: false,
+            fabric_id: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -3116,7 +3172,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.is_zero_copy() {
             return;
         }
         let range = (address, address + len);
@@ -3251,7 +3307,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.is_zero_copy() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -3436,7 +3492,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.is_zero_copy() {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -3518,7 +3574,7 @@ impl Shadow {
     /// (`crate::host::late`): the ranges are those of flights in the air,
     /// which are then settled before this refresh.
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.is_zero_copy() {
             return false;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3565,7 +3621,7 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
-        if self.place.is_some() {
+        if self.is_zero_copy() {
             return false;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3725,8 +3781,8 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // In place / Motor 3 fabric: the card reads title memory itself.
+        if self.is_zero_copy() {
             return 0;
         }
         // If backed by the shared Tiled Physical-Page Pool, fast-check whether
@@ -3784,7 +3840,7 @@ impl Shadow {
         if !crate::stamp::on() {
             return false;
         }
-        if self.place.is_some() {
+        if self.is_zero_copy() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4602,6 +4658,9 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if let Some(shadow) = crate::fabric::find(address, len) {
+        return Some(shadow);
+    }
     lookup(address, len, false)
 }
 
@@ -4633,6 +4692,9 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Looks up an already-created shadow covering `[address, address + len)`
 /// without creating a new loose window if none exists.
 pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if let Some(shadow) = crate::fabric::find(address, len) {
+        return Some(shadow);
+    }
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
@@ -4731,11 +4793,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`): the title's 32-bit
         // graphics heap in place, big or not (covers the 174 MB ring buffer).
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            Shadow::register_in_fabric(&shadow);
+            entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            Shadow::register_in_fabric(&shadow);
+            entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -5153,6 +5219,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         .or_else(|| crate::inplace::place_for(start, len, true))
     {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        Shadow::register_in_fabric(&shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
@@ -5168,6 +5235,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         && let Some(placed) = crate::inplace::place_for(sub_start, sub_len, true)
     {
         let shadow = Arc::new(Shadow::placed(placed, sub_start, sub_len, true));
+        Shadow::register_in_fabric(&shadow);
         note(&shadow);
         map.insert((sub_start, sub_len), shadow.clone());
         return Some(shadow);
@@ -5276,6 +5344,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     const LATELY: u64 = 512;
     if len == 0 {
         return None;
+    }
+    if let Some(shadow) = crate::fabric::find(address, len) {
+        return Some(shadow);
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
