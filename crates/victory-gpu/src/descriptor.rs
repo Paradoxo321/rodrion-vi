@@ -174,6 +174,21 @@ fn wide_sync() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_SYNC").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_DESC_SYNC_FUSED=1` (default off): fuse `scan + mirror` into a single
+/// parallel `wide_run` pass in `sync_heaps` while keeping `wide_min = 4`, avoiding
+/// the second worker-pool barrier, `dirty_batch` Vec allocation/extend, and slice clones.
+#[cfg(windows)]
+fn desc_sync_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_SYNC_FUSED").is_some_and(|v| v == "1"))
+}
+
+#[inline]
+#[cfg(any(windows, test))]
+fn sync_wide_min(skip_tabled_pages: bool, fused: bool) -> usize {
+    if skip_tabled_pages && !fused { 16 } else { 4 }
+}
+
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -188,6 +203,7 @@ pub(crate) fn sync_heaps() {
     let mut parts: Vec<(usize, usize)> = Vec::new();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let skip_tabled_pages = host::sync_skip_tabled_pages();
+    let inline_mirror = skip_tabled_pages || desc_sync_fused();
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -286,7 +302,7 @@ pub(crate) fn sync_heaps() {
                             if tag != VIEW_TAG && host.is_empty_slot(index as u32) {
                                 continue;
                             }
-                            if skip_tabled_pages {
+                            if inline_mirror {
                                 // Fused scan+mirror in one pass (avoids second wide_run barrier & Vec alloc).
                                 host.mirror(index as u32, handle, false);
                                 m_inline += 1;
@@ -299,7 +315,7 @@ pub(crate) fn sync_heaps() {
             }
             (p_cnt, l_cnt, t_skip, m_inline, p_skip, b_saved, batch)
         };
-        let wide_min = if skip_tabled_pages { 16 } else { 4 };
+        let wide_min = sync_wide_min(skip_tabled_pages, desc_sync_fused());
         let dirty_batch: Vec<(u32, u64)> = if wide_sync() && parts.len() >= wide_min {
             wide_calls += 1;
             // Reuse persistent `wide_run` thread pool instead of spawning fresh
@@ -425,8 +441,9 @@ pub(crate) fn sync_line(frames: f64) {
         micros as f64 / 1000.0 / frames
     );
     tracing::info!(
-        "sync_heaps breakdown (VICTORY_SYNC_SKIP_TABLED_PAGES={}): take {:.2} ms, scan {:.2} ms, mirror {:.2} ms, {:.1} pages skipped ({:.2} MB copy saved), {:.1} wide_run calls/frame",
+        "sync_heaps breakdown (VICTORY_SYNC_SKIP_TABLED_PAGES={}, FUSED={}): take {:.2} ms, scan {:.2} ms, mirror {:.2} ms, {:.1} pages skipped ({:.2} MB copy saved), {:.1} wide_run calls/frame",
         u8::from(host::sync_skip_tabled_pages()),
+        u8::from(desc_sync_fused()),
         take_us as f64 / 1000.0 / frames,
         scan_us as f64 / 1000.0 / frames,
         mirror_us as f64 / 1000.0 / frames,
@@ -1678,5 +1695,15 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn desc_sync_fused_defaults_off_and_keeps_wide_min_4() {
+        #[cfg(windows)]
+        assert!(!super::desc_sync_fused());
+        assert_eq!(super::sync_wide_min(false, false), 4);
+        assert_eq!(super::sync_wide_min(false, true), 4);
+        assert_eq!(super::sync_wide_min(true, false), 16);
+        assert_eq!(super::sync_wide_min(true, true), 4);
     }
 }

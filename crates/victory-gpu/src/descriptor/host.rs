@@ -118,7 +118,10 @@ pub(crate) struct HostHeap {
     /// are due: such a texture is uploaded when a draw reads it through a
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
+    /// `textures` queue ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Lock-free mirror of whether each slot sits in `textures.slots` (`VICTORY_QUEUE_MARKS=1`).
+    queue_marks: std::sync::Arc<QueueMarks>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -584,6 +587,71 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
+/// Which title slots the texture queue holds, readable without its lock
+/// (`VICTORY_QUEUE_MARKS=1`): stores each queued slot's write number (`0` = not queued).
+#[derive(Default)]
+struct QueueMarks(Box<[std::sync::atomic::AtomicU64]>);
+
+impl QueueMarks {
+    fn new(count: usize) -> Self {
+        QueueMarks((0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+    }
+
+    fn set(&self, index: u32, write: u64) {
+        if let Some(mark) = self.0.get(index as usize) {
+            mark.store(write, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn get(&self, index: u32) -> Option<u64> {
+        Some(self.0.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// `VICTORY_QUEUE_MARKS=1` (default off): skip `textures.lock()` at read-mostly/no-op
+/// sites where atomic [`QueueMarks`] prove the texture queue would not change.
+fn queue_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_MARKS").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_QUEUE_MARKS`) Locks spared by site: `[0]` `queue_texture`, `[1]` `tabled_in`, `[2]` `stale`.
+pub(crate) static QUEUE_SPARED: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+thread_local! {
+    static SPARED: std::cell::Cell<([u32; 3], u32)> = const { std::cell::Cell::new(([0; 3], 0)) };
+}
+
+fn spared(site: usize) {
+    SPARED.with(|c| {
+        let (mut v, mut n) = c.get();
+        v[site] += 1;
+        n += 1;
+        if n >= 256 {
+            for (k, x) in v.iter_mut().enumerate() {
+                QUEUE_SPARED[k].fetch_add(u64::from(std::mem::take(x)), std::sync::atomic::Ordering::Relaxed);
+            }
+            n = 0;
+        }
+        c.set((v, n));
+    });
+}
+
+/// Telemetry line for `VICTORY_QUEUE_MARKS=1`.
+pub(crate) fn queue_marks_line(frames: f64) {
+    if !queue_marks() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [a, b, c] = [0, 1, 2].map(|i| QUEUE_SPARED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / f);
+    if a + b + c > 0.0 {
+        tracing::info!(
+            "texture queue marks (VICTORY_QUEUE_MARKS=1) per frame: lock skipped for {a:.0} slot records, {b:.0} table reads, {c:.0} stale-view notes"
+        );
+    }
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -595,9 +663,27 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    marks: std::sync::Arc<QueueMarks>,
 }
 
 impl TextureQueue {
+    fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
+        TextureQueue { marks, ..Default::default() }
+    }
+
+    fn put(&mut self, index: u32, waiting: Waiting) {
+        self.marks.set(index, waiting.write);
+        self.slots.insert(index, waiting);
+    }
+
+    fn take_out(&mut self, index: u32) -> bool {
+        let was = self.slots.remove(&index).is_some();
+        if was {
+            self.marks.set(index, 0);
+        }
+        was
+    }
+
     /// A texture view was written into slot `index` in `frame`, due from
     /// frame `due`. `seen`: it was not written, a draw or the pass made
     /// the host slot from a view the queue may hold already, which then
@@ -608,11 +694,11 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
-        self.slots.remove(&index);
+        self.take_out(index);
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -658,7 +744,7 @@ impl TextureQueue {
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.slots.remove(&index);
+            self.take_out(index);
         }
     }
 
@@ -736,7 +822,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1029,6 +1115,7 @@ impl HostHeap {
         let shard_len = (count as usize).div_ceil(SLOT_SHARDS);
         let kept_shard_len = ((count + extra) as usize).div_ceil(SLOT_SHARDS);
         let bit_words = if sampler { 0 } else { (count as usize).div_ceil(64) };
+        let queue_marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             heap,
             cpu,
@@ -1051,7 +1138,8 @@ impl HostHeap {
             strides,
             buffers: (0..bit_words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             changed: (0..bit_words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-            textures: Mutex::default(),
+            textures: Mutex::new(TextureQueue::with_marks(queue_marks.clone())),
+            queue_marks,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -1610,12 +1698,23 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
+                if self.queued(index) == Some(false) {
+                    spared(1);
+                    return;
+                }
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.slots.remove(&index).is_some() {
+                if textures.take_out(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
         }
+    }
+
+    fn queued(&self, index: u32) -> Option<bool> {
+        if !queue_marks() {
+            return None;
+        }
+        self.queue_marks.get(index).map(|w| w != 0)
     }
 
     /// Whether title slot `index` was a table's within the last
@@ -1649,7 +1748,20 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
-        if texture && !read_now {
+        let keeps = texture && !read_now;
+        let unchanged_if_queued = match (keeps, seen) {
+            (true, true) => Some(true),
+            (true, false) => None,
+            (false, _) => Some(false),
+        };
+        if unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
+            if !keeps && bit_test(&self.has_texture, index) {
+                bit_set(&self.has_texture, index, false);
+            }
+            spared(0);
+            return;
+        }
+        if keeps {
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1772,10 +1884,29 @@ impl HostHeap {
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            for &slot in &stale {
-                textures.remove(slot);
-                bit_set(&self.has_texture, slot, false);
+            if queue_marks() {
+                let queued: Vec<u32> = stale
+                    .iter()
+                    .copied()
+                    .filter(|&slot| self.queued(slot) != Some(false))
+                    .collect();
+                for &slot in &stale {
+                    bit_set(&self.has_texture, slot, false);
+                }
+                if queued.is_empty() {
+                    spared(2);
+                } else {
+                    let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                    for slot in queued {
+                        textures.remove(slot);
+                    }
+                }
+            } else {
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                for &slot in &stale {
+                    textures.remove(slot);
+                    bit_set(&self.has_texture, slot, false);
+                }
             }
         }
         let stride = view.and_then(view_stride);
@@ -2502,10 +2633,90 @@ fn view_extent() -> bool {
 /// part's one), and for buffer objects, a part that also lies in a smaller
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
+/// `VICTORY_HEAP_BUFFER_SLIM=1` (default off): avoid calling `shadow::find(base, width)`
+/// twice in [`buffer_copy`] (reusing the `whole` shadow found for the `own_bytes` check)
+/// and skip empty/untagged slots before `mirror_for_heap` in `heap_buffer_pass`.
+pub(crate) fn heap_buffer_slim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_BUFFER_SLIM").is_some_and(|v| v == "1"))
+}
+
+/// `[0]` duplicate `shadow::find(base, width)` calls eliminated,
+/// `[1]` empty/untagged slots skipped before `mirror_for_heap`,
+/// `[2]` total `buffer_copy` resolutions.
+pub(crate) static HEAP_BUFFER_SLIM_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Telemetry line for `VICTORY_HEAP_BUFFER_SLIM=1`.
+pub(crate) fn heap_buffer_slim_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !heap_buffer_slim() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [saved, empty, total] = [0, 1, 2].map(|i| HEAP_BUFFER_SLIM_STATS[i].swap(0, Relaxed) as f64 / f);
+    if saved + empty + total > 0.0 {
+        tracing::info!(
+            "heap buffer slim (VICTORY_HEAP_BUFFER_SLIM=1) per frame: {saved:.0} duplicate shadow::find saved (of {total:.0} buffer_copy), {empty:.0} empty slots skipped"
+        );
+    }
+}
+
+/// Pure resolution helper for [`buffer_copy`] when `VICTORY_HEAP_BUFFER_SLIM=1`:
+/// calls `find_extent(base, width)` at most once across both `own_bytes` and `view_extent`.
+fn resolve_buffer_copy_slim<S: Clone>(
+    address: u64,
+    len: u64,
+    extent: Option<(u64, u64)>,
+    fields: Option<(u64, u32, u64, u32, bool)>,
+    use_view_extent: bool,
+    mut find_extent: impl FnMut(u64, u64) -> Option<(u64, S)>,
+    own_bytes_fn: impl FnOnce(u64, u64, u64, u32, u64, u32, bool) -> Option<(u64, u64)>,
+    mut find_range: impl FnMut(u64, u64) -> Option<S>,
+) -> (Option<(S, u64, u64)>, bool) {
+    if len == 0 {
+        return (None, false);
+    }
+    if let Some((base, width)) = extent
+        && let Some((whole_offset, whole)) = find_extent(base, width)
+    {
+        if let Some((first, count, element, stride, unknown)) = fields
+            && let Some((start, bytes)) = own_bytes_fn(whole_offset, base, first, count, element, stride, unknown)
+            && let Some(own) = find_range(start, bytes)
+        {
+            return (Some((own, start, bytes)), false);
+        }
+        if use_view_extent && address >= base && address - base < width.max(1) {
+            return (Some((whole, address, len)), true);
+        }
+    }
+    (find_range(address, len).map(|shadow| (shadow, address, len)), false)
+}
+
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
+    }
+    if heap_buffer_slim() {
+        HEAP_BUFFER_SLIM_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (resolved, saved_dup) = resolve_buffer_copy_slim(
+            address,
+            len,
+            buffer_extent(view),
+            buffer_fields(view),
+            view_extent(),
+            |base, width| {
+                let s = crate::shadow::find(base, width)?;
+                Some((s.offset(base), s))
+            },
+            own_bytes,
+            crate::shadow::exact,
+        );
+        if saved_dup {
+            HEAP_BUFFER_SLIM_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return resolved.or_else(|| crate::shadow::find(address, len).map(|shadow| (shadow, address, len)));
     }
     // A view off its buffer's elements is made on a copy of its own bytes
     // (`own_bytes`): the same question `buffer_srv` and `buffer_uav` ask,
@@ -4180,5 +4391,126 @@ mod tabled_page_skip_tests {
             untabled_subrange(&slots, 0, 2048, frame, true, true),
             (Some((500, 501)), 2047)
         );
+    }
+}
+
+#[cfg(test)]
+mod phase3_slim_and_queue_marks_tests {
+    use std::sync::Arc;
+    use super::{QueueMarks, TextureQueue, heap_buffer_slim, own_bytes_if, queue_marks, resolve_buffer_copy_slim};
+
+    #[test]
+    fn heap_buffer_slim_defaults_off_and_avoids_duplicate_find() {
+        assert!(!heap_buffer_slim());
+        assert!(!queue_marks());
+
+        let base = 0x1000_0000u64;
+        let width = 0x2000u64;
+        let addr = base + 0x100;
+        let len = 64u64;
+
+        // 1. view_extent hit when own_bytes misses: find_extent must be called ONCE (not twice).
+        let mut extent_calls = 0usize;
+        let (res, saved) = resolve_buffer_copy_slim(
+            addr,
+            len,
+            Some((base, width)),
+            None,
+            true,
+            |b, w| {
+                extent_calls += 1;
+                assert_eq!((b, w), (base, width));
+                Some((0u64, 77u32))
+            },
+            own_bytes_if_unused,
+            |_, _| panic!("should not reach find_range on view_extent hit"),
+        );
+        assert_eq!(extent_calls, 1);
+        assert!(saved);
+        assert_eq!(res, Some((77u32, addr, len)));
+
+        // 2. own_bytes hit (offset 8 is off 12-byte elements): find_extent called once, returns own shadow, saved = false.
+        let mut extent_calls2 = 0usize;
+        let (res2, saved2) = resolve_buffer_copy_slim(
+            addr,
+            len,
+            Some((base, width)),
+            Some((3, 10, 12, 0, false)),
+            true,
+            |_, _| {
+                extent_calls2 += 1;
+                Some((8u64, 77u32))
+            },
+            |wo, b, f, c, e, st, u| own_bytes_if(true, wo, b, f, c, e, st, u),
+            |s, bytes| {
+                assert_eq!((s, bytes), (base + 36, 120));
+                Some(88u32)
+            },
+        );
+        assert_eq!(extent_calls2, 1);
+        assert!(!saved2);
+        assert_eq!(res2, Some((88u32, base + 36, 120)));
+
+        // 3. No extent: falls back to find_range cleanly.
+        let (res3, saved3) = resolve_buffer_copy_slim(
+            addr,
+            len,
+            None,
+            None,
+            true,
+            |_, _| panic!("must not call find_extent when extent is None"),
+            own_bytes_if_unused,
+            |a, l| {
+                assert_eq!((a, l), (addr, len));
+                Some(99u32)
+            },
+        );
+        assert!(!saved3);
+        assert_eq!(res3, Some((99u32, addr, len)));
+    }
+
+    fn own_bytes_if_unused(
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+        _: u64,
+        _: u32,
+        _: bool,
+    ) -> Option<(u64, u64)> {
+        None
+    }
+
+    #[test]
+    fn queue_marks_track_every_insert_and_removal() {
+        let marks = Arc::new(QueueMarks::new(16));
+        let mut q = TextureQueue::with_marks(marks.clone());
+        assert_eq!(marks.get(4), Some(0));
+
+        q.written(4, 10, 0, false);
+        let w1 = marks.get(4).unwrap();
+        assert_ne!(w1, 0);
+
+        // `seen = true` while already queued must keep the same write number and mark.
+        q.written(4, 11, 0, true);
+        assert_eq!(marks.get(4), Some(w1));
+
+        // `done` with old write removes slot and clears mark.
+        q.done(4, w1);
+        assert_eq!(marks.get(4), Some(0));
+
+        // `changed` inserts slot and updates mark, `remove` clears it.
+        q.changed(7, 12, 12);
+        let w2 = marks.get(7).unwrap();
+        assert_ne!(w2, 0);
+        q.remove(7);
+        assert_eq!(marks.get(7), Some(0));
+
+        // `take_out` clears mark and returns whether slot was present.
+        q.written(9, 13, 0, false);
+        assert_ne!(marks.get(9).unwrap(), 0);
+        assert!(q.take_out(9));
+        assert!(!q.take_out(9));
+        assert_eq!(marks.get(9), Some(0));
     }
 }

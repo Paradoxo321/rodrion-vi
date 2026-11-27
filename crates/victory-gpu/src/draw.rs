@@ -758,6 +758,7 @@ fn heap_buffer_pass(
     }
     static WIDE_HEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let wide_heap = *WIDE_HEAP.get_or_init(|| std::env::var_os("VICTORY_WIDE_HEAP").is_none_or(|v| v != "0"));
+    let slim = crate::descriptor::host::heap_buffer_slim();
     if wide_heap && slots.len() >= 128 {
         type Resolved = (
             u32,
@@ -788,6 +789,11 @@ fn heap_buffer_pass(
                         };
                         let rec = crate::descriptor::record_at(handle);
                         let entry = crate::descriptor::record_entry(rec);
+                        if slim && entry.is_none() && host.is_empty_slot(index) {
+                            crate::descriptor::host::HEAP_BUFFER_SLIM_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            out.push((index, None));
+                            continue;
+                        }
                         let Some(view) = host.mirror_for_heap(index, handle) else {
                             out.push((index, None));
                             continue;
@@ -841,6 +847,11 @@ fn heap_buffer_pass(
             };
             let rec = crate::descriptor::record_at(handle);
             let entry = crate::descriptor::record_entry(rec);
+            if slim && entry.is_none() && host.is_empty_slot(index) {
+                crate::descriptor::host::HEAP_BUFFER_SLIM_STATS[1].fetch_add(1, Ordering::Relaxed);
+                ranges.forget(index);
+                continue;
+            }
             let Some(view) = host.mirror_for_heap(index, handle) else {
                 ranges.forget(index);
                 continue;

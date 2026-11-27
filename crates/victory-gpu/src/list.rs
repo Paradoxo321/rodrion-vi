@@ -915,6 +915,38 @@ pub(crate) fn copy_on_gpu_inflight() -> bool {
 pub(crate) static COPY_ON_GPU_STATS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// `VICTORY_COPY_ON_GPU_SUBMIT=1` (default off): run submit-time GPU copy
+/// offload (`Host::offload_in_flight_copies`) capped at
+/// [`copy_on_gpu_submit_max_bytes`] without paying the per-copy `LINE.written`
+/// lock check during command list recording (`try_copy_buffer_on_gpu`).
+#[cfg(windows)]
+pub(crate) fn copy_on_gpu_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_ON_GPU_SUBMIT").is_some_and(|v| v == "1"))
+}
+
+/// Maximum bytes for a `Step::Copy` offloaded at submit time when
+/// `VICTORY_COPY_ON_GPU_SUBMIT=1` (`VICTORY_COPY_ON_GPU_SUBMIT_MAX_KB`,
+/// clamped `4..=4096`, default `256` KiB).
+#[cfg(windows)]
+pub(crate) fn copy_on_gpu_submit_max_bytes() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_COPY_ON_GPU_SUBMIT_MAX_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(256, |kb| kb.clamp(4, 4096))
+            * 1024
+    })
+}
+
+/// `[0]` offloaded as `Readback`, `[1]` offloaded as `ShadowToShadow`,
+/// `[2]` total bytes offloaded at submit time, `[3]` declined copies touching
+/// `LINE.written`, `[4]` `WHY_READ` settles avoided.
+#[cfg(windows)]
+pub(crate) static COPY_ON_GPU_SUBMIT_STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuCopyRoute {
     Cpu,

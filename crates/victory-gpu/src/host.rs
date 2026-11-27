@@ -2990,8 +2990,9 @@ fn ranges_overlap(a0: usize, a_len: usize, b0: usize, b_len: usize) -> bool {
 }
 
 /// Plans submit-time GPU offload (`Readback` or `ShadowToShadow`) for `Step::Copy`
-/// steps whose source touches `LINE.written`.
+/// steps whose source touches `LINE.written`, with a 4 MiB cap.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn plan_submit_copy_offload<P, D>(
     written: &[(usize, usize)],
     linear_rb_written: &[(usize, usize)],
@@ -3000,6 +3001,31 @@ fn plan_submit_copy_offload<P, D>(
     find_dst: impl Fn(usize, usize) -> Option<(usize, usize, D)>,
     cbv_src_bufs: &[std::collections::HashSet<usize>],
     dst_any_shadow: impl Fn(usize, usize) -> bool,
+) -> (Vec<PlannedOffload<P, D>>, Vec<(usize, usize, usize, OffloadDeclineReason)>) {
+    plan_submit_copy_offload_capped(
+        written,
+        linear_rb_written,
+        copies,
+        find_producer,
+        find_dst,
+        cbv_src_bufs,
+        dst_any_shadow,
+        4 << 20,
+    )
+}
+
+/// Plans submit-time GPU offload (`Readback` or `ShadowToShadow`) for `Step::Copy`
+/// steps whose source touches `LINE.written`, bounded by `max_len`.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn plan_submit_copy_offload_capped<P, D>(
+    written: &[(usize, usize)],
+    linear_rb_written: &[(usize, usize)],
+    copies: &[CopyDesc],
+    find_producer: impl Fn(usize, usize) -> Option<(usize, usize, P)>,
+    find_dst: impl Fn(usize, usize) -> Option<(usize, usize, D)>,
+    cbv_src_bufs: &[std::collections::HashSet<usize>],
+    dst_any_shadow: impl Fn(usize, usize) -> bool,
+    max_len: usize,
 ) -> (Vec<PlannedOffload<P, D>>, Vec<(usize, usize, usize, OffloadDeclineReason)>) {
     use std::collections::{HashMap, HashSet};
     let mut planned = Vec::new();
@@ -3024,7 +3050,7 @@ fn plan_submit_copy_offload<P, D>(
         if !touches(written, src, src_end) {
             continue;
         }
-        if len == 0 || len > (4 << 20) {
+        if len == 0 || len > max_len {
             declined.push((dst, src, len, OffloadDeclineReason::TooLarge));
             continue;
         }
@@ -5408,13 +5434,13 @@ impl Host {
     /// steps reading in-flight shader-written buffers (`LINE.written`) into GPU-side
     /// `CopyBufferRegion` -> `READBACK` copies inside each list's prelude when safe,
     /// avoiding a blocking `WHY_READ` settle.
-    fn offload_in_flight_copies(&self, runs: &[&HostList]) {
+    fn offload_in_flight_copies(&self, runs: &[&HostList], max_len: usize) -> usize {
         use std::sync::Arc;
         use std::sync::atomic::Ordering::Relaxed;
         let (written, flight_backs, linear_rb_written, settling) = {
             let line = line();
             if line.written.is_empty() {
-                return;
+                return 0;
             }
             let written = line.written.clone();
             let mut flight_backs: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
@@ -5438,7 +5464,7 @@ impl Host {
             })
         });
         if !has_hit {
-            return;
+            return 0;
         }
         let mut copies = Vec::new();
         for (list_idx, list) in runs.iter().enumerate() {
@@ -5502,7 +5528,7 @@ impl Host {
                 None
             }
         };
-        let (planned, declined) = plan_submit_copy_offload::<Arc<crate::shadow::Shadow>, Arc<crate::shadow::Shadow>>(
+        let (planned, declined) = plan_submit_copy_offload_capped::<Arc<crate::shadow::Shadow>, Arc<crate::shadow::Shadow>>(
             &written,
             &linear_rb_written,
             &copies,
@@ -5510,7 +5536,11 @@ impl Host {
             find_dst,
             &cbv_src_bufs,
             |dst, len| crate::shadow::find_existing(dst as u64, len as u64).is_some(),
+            max_len,
         );
+        if !declined.is_empty() {
+            crate::list::COPY_ON_GPU_SUBMIT_STATS[3].fetch_add(declined.len() as u64, Relaxed);
+        }
         for (dst, src, len, reason) in declined {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if LOGGED.fetch_add(1, Relaxed) < 12 {
@@ -5523,10 +5553,11 @@ impl Host {
                     } else {
                         reason.as_str()
                     },
-                    "COPY_ON_GPU_INFLIGHT declined submit-time offload"
+                    "COPY_ON_GPU_SUBMIT/INFLIGHT declined submit-time offload"
                 );
             }
         }
+        let mut applied = 0usize;
         // Iterate in reverse order so `remove`/`insert` preserves earlier indices in each list.
         for item in planned.into_iter().rev() {
             let (list_idx, step_idx, src_shadow, target) =
@@ -5551,6 +5582,7 @@ impl Host {
                     let src_off = src_shadow.offset(src as u64);
                     deferred.gpu_readback_copies.push((src_shadow, src_off, rb.clone(), len as u64));
                     deferred.backs.push((rb, dst, [len, 1, len]));
+                    crate::list::COPY_ON_GPU_SUBMIT_STATS[0].fetch_add(1, Relaxed);
                 }
                 OffloadTarget::ShadowToShadow(dst_shadow) => {
                     let mut deferred = runs[list_idx].deferred();
@@ -5568,12 +5600,16 @@ impl Host {
                         deferred.copies.insert(step_idx, Step::Refresh(dst_shadow.clone(), dst, len));
                     }
                     deferred.gpu_s2s_copies.push((src_shadow, src_off, dst_shadow, dst_off, len as u64));
+                    crate::list::COPY_ON_GPU_SUBMIT_STATS[1].fetch_add(1, Relaxed);
                 }
             }
+            applied += 1;
+            crate::list::COPY_ON_GPU_SUBMIT_STATS[2].fetch_add(len as u64, Relaxed);
             crate::list::COPY_ON_GPU_STATS[0].fetch_add(1, Relaxed);
             crate::list::COPY_ON_GPU_STATS[1].fetch_add(len as u64, Relaxed);
             crate::list::COPY_ON_GPU_STATS[3].fetch_add(1, Relaxed);
         }
+        applied
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -5596,9 +5632,18 @@ impl Host {
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else {
-            if crate::list::copy_on_gpu_inflight() {
-                self.offload_in_flight_copies(runs);
-            }
+            let submit_offload_on = crate::list::copy_on_gpu_submit();
+            let inflight_on = crate::list::copy_on_gpu_inflight();
+            let offloaded = if inflight_on || submit_offload_on {
+                let max_len = if inflight_on {
+                    4 << 20
+                } else {
+                    crate::list::copy_on_gpu_submit_max_bytes()
+                };
+                self.offload_in_flight_copies(runs, max_len)
+            } else {
+                0
+            };
             if let Some(why) = late_blocked(runs) {
                 if relay_exact() && why == WHY_READ {
                     // Only until the flights that may write what is read have
@@ -5607,6 +5652,8 @@ impl Host {
                 } else {
                     self.settle(&mut submitted, why);
                 }
+            } else if offloaded > 0 {
+                crate::list::COPY_ON_GPU_SUBMIT_STATS[4].fetch_add(1, Ordering::Relaxed);
             }
         }
         // Descriptors the title copied into placed heaps directly, before
@@ -8395,6 +8442,8 @@ impl Meter {
             }
         }
         crate::descriptor::sync_line(frames);
+        crate::descriptor::host::heap_buffer_slim_line(frames);
+        crate::descriptor::host::queue_marks_line(frames);
         crate::watch::fast_stats_line(frames);
         crate::tiled::fast_sync_line(frames);
         {
@@ -8417,6 +8466,19 @@ impl Meter {
                     u8::from(crate::list::copy_on_gpu()),
                     u8::from(crate::list::copy_on_gpu_inflight()),
                     gpu_bytes / 1024.0,
+                );
+            }
+        }
+        {
+            let [rb, s2s, bytes, declined, avoided] = [0, 1, 2, 3, 4].map(|i| {
+                crate::list::COPY_ON_GPU_SUBMIT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames
+            });
+            if rb + s2s + declined + avoided > 0.0 {
+                tracing::info!(
+                    "submit-time GPU copy offload per frame (VICTORY_COPY_ON_GPU_SUBMIT={}, max={} KiB): {rb:.1} readback, {s2s:.1} s2s ({:.1} KiB), {declined:.1} declined, {avoided:.1} WHY_READ settles avoided",
+                    u8::from(crate::list::copy_on_gpu_submit()),
+                    crate::list::copy_on_gpu_submit_max_bytes() / 1024,
+                    bytes / 1024.0,
                 );
             }
         }
@@ -9844,5 +9906,70 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // Disjoint with gap: [300, 364) -> false, range unchanged
         assert!(!super::try_coalesce_refresh_range(&mut at, &mut len, 300, 64));
         assert_eq!((at, len), (80, 148));
+    }
+
+    #[test]
+    fn submit_copy_offload_capped_respects_max_len_and_defaults() {
+        use super::{CopyDesc, CopyDescKind, OffloadDeclineReason, OffloadTarget, plan_submit_copy_offload_capped};
+        assert!(!crate::list::copy_on_gpu_submit());
+        assert_eq!(crate::list::copy_on_gpu_submit_max_bytes(), 256 * 1024);
+
+        let src = 0x289d_afe0usize;
+        let dst = 0x9_8be5_c460usize;
+        let written = vec![(src, src + (512 << 10))];
+        let max_len = 256 << 10;
+
+        // 20 KiB copy within 256 KiB cap -> accepted (Readback & ShadowToShadow)
+        let small = [CopyDesc {
+            list_idx: 0,
+            step_idx: 0,
+            kind: CopyDescKind::Copy { dst, src, len: 20480 },
+        }];
+        let (p_rb, d_rb) = plan_submit_copy_offload_capped::<usize, usize>(
+            &written,
+            &[],
+            &small,
+            |_, _| Some((10, 100, 42)),
+            |_, _| None,
+            &[],
+            |_, _| false,
+            max_len,
+        );
+        assert!(d_rb.is_empty(), "expected no declined copy, got {d_rb:?}");
+        assert_eq!(p_rb.len(), 1);
+        assert_eq!(p_rb[0].target, OffloadTarget::Readback);
+
+        let (p_s2s, d_s2s) = plan_submit_copy_offload_capped::<usize, usize>(
+            &written,
+            &[],
+            &small,
+            |_, _| Some((10, 100, 42)),
+            |_, _| Some((20, 200, 99)),
+            &[],
+            |_, _| true,
+            max_len,
+        );
+        assert!(d_s2s.is_empty(), "expected no declined copy, got {d_s2s:?}");
+        assert_eq!(p_s2s.len(), 1);
+        assert_eq!(p_s2s[0].target, OffloadTarget::ShadowToShadow(99));
+
+        // 512 KiB copy above 256 KiB cap -> declined with TooLarge
+        let big = [CopyDesc {
+            list_idx: 0,
+            step_idx: 0,
+            kind: CopyDescKind::Copy { dst, src, len: 512 << 10 },
+        }];
+        let (p_big, d_big) = plan_submit_copy_offload_capped::<usize, usize>(
+            &written,
+            &[],
+            &big,
+            |_, _| Some((10, 100, 42)),
+            |_, _| None,
+            &[],
+            |_, _| false,
+            max_len,
+        );
+        assert!(p_big.is_empty());
+        assert_eq!(d_big[0].3, OffloadDeclineReason::TooLarge);
     }
 }

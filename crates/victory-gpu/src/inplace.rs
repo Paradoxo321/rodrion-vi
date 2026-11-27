@@ -190,7 +190,7 @@ fn place_in_section(
     sec_offset: u64,
 ) -> Result<Placed, Option<Option<windows::core::Error>>> {
     let sec_bytes = {
-        let v = views();
+        let v = views_read();
         match v.sections.iter().find(|s| s.0 == section) {
             Some(&(_, sz, true)) if sec_offset.saturating_add(bytes) <= sz => sz,
             _ => return Err(None),
@@ -526,7 +526,7 @@ pub fn title_memory_freeing_sync(at: usize, len: usize) {
 pub fn title_memory_section_gone(section: usize) {
     crate::tiled::section_gone(section);
     {
-        let mut v = views();
+        let mut v = views_write();
         v.sections.retain(|s| s.0 != section);
     }
     let removed = SECTION_HEAPS
@@ -643,8 +643,8 @@ struct Views {
     sections: Vec<(usize, u64, bool)>,
 }
 
-static VIEWS: Mutex<Views> =
-    Mutex::new(Views { views: BTreeMap::new(), pages: BTreeMap::new(), sections: Vec::new() });
+static VIEWS: std::sync::RwLock<Views> =
+    std::sync::RwLock::new(Views { views: BTreeMap::new(), pages: BTreeMap::new(), sections: Vec::new() });
 
 /// Monotonic generation bumped whenever `xmem` maps or unmaps a physical-page view.
 static VIEW_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -729,7 +729,7 @@ pub(crate) fn pages_in_range(start_64k: usize, n_tiles: usize) -> (u64, Vec<Opti
         return (view_epoch(), out);
     }
     let end = start_64k.saturating_add(n_tiles * K64);
-    let v = views();
+    let v = views_read();
     let epoch = VIEW_EPOCH.load(Ordering::Acquire);
     let mut visit = |base: usize, bytes: usize, section: usize, offset: u64| {
         let lo = base.max(start_64k);
@@ -757,14 +757,18 @@ pub(crate) fn pages_in_range(start_64k: usize, n_tiles: usize) -> (u64, Vec<Opti
     (epoch, out)
 }
 
-fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    let mut v = views();
+    let mut v = views_write();
     v.sections.retain(|s| s.0 != section);
     v.sections.push((section, bytes, committed));
 }
@@ -773,7 +777,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
-        let mut v = views();
+        let mut v = views_write();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             v.pages.entry((section, offset + (k * K64) as u64)).or_default().push(at + k * K64);
@@ -790,7 +794,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views();
+    let mut v = views_write();
     if v.views.is_empty() {
         return;
     }
@@ -823,7 +827,7 @@ pub(crate) fn views_between(start: usize, end: usize) -> Vec<(usize, usize)> {
     if start >= end {
         return Vec::new();
     }
-    let v = views();
+    let v = views_read();
     let mut out = Vec::new();
     if let Some((&base, &(bytes, _, _))) = v.views.range(..=start).next_back()
         && base + bytes > start
@@ -847,7 +851,7 @@ static ALIASES: Mutex<Vec<(usize, usize, u64)>> = Mutex::new(Vec::new());
 /// `None` if the range is not inside one title view, or the section cannot be mapped.
 pub(crate) fn host_alias(at: usize, len: usize) -> Option<*mut u8> {
     let (within, bytes, section, offset, size) = {
-        let v = views();
+        let v = views_read();
         let (&base, &(bytes, section, offset)) = v.views.range(..=at).next_back()?;
         let size = v.sections.iter().find(|s| s.0 == section).map(|s| s.1)?;
         (at.checked_sub(base)?, bytes, section, offset, size)
@@ -886,7 +890,7 @@ pub(crate) fn host_alias(at: usize, len: usize) -> Option<*mut u8> {
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
-    let v = views();
+    let v = views_read();
     let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
         return Vec::new();
     };
@@ -904,7 +908,7 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     if len == 0 {
         return Vec::new();
     }
-    let v = views();
+    let v = views_read();
     let end = offset.saturating_add(len as u64);
     let mut pages: Vec<usize> = Vec::new();
     let mut at = offset - offset % K64 as u64;
@@ -964,13 +968,13 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
-    cover_in(&views().views, at, len)
+    cover_in(&views_read().views, at, len)
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one another
 /// in virtual memory and in one section alike: `(first_va, bytes, section, offset)`.
 pub(crate) fn stretch(at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
-    let v = views();
+    let v = views_read();
     stretch_in(&v.views, at, len)
 }
 
@@ -1545,7 +1549,7 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
             }
         }
     }
-    let v = views();
+    let v = views_read();
     let (count, bytes) = (v.views.len(), v.views.values().map(|view| view.0 as u64).sum::<u64>());
     let pages = v.views.values().filter(|view| view.0 == K64).count();
     let big = v.views.values().map(|view| view.0).max().unwrap_or(0);
