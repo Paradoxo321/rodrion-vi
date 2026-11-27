@@ -225,6 +225,7 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::tight_ram() || crate::residency::pressured() {
         crate::texture::trim_spare_staging();
+        crate::list::trim_idle_under_pressure();
     }
     if crate::residency::trim_needed() || crate::residency::tight_ram() {
         crate::shadow::evict_unused();
@@ -915,6 +916,9 @@ pub(crate) struct HostList {
     mesh_batch: Mutex<Option<crate::indirect::MeshBatch>>,
     /// Whether this list called `begin_command` (draws/dispatches reading descriptors).
     used_descriptors: std::sync::atomic::AtomicBool,
+    /// High-water mark of recorded D3D12 command accesses on this list's allocator
+    /// (`ID3D12CommandAllocator::Reset` never shrinks backing memory).
+    peak_ops: std::sync::atomic::AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4208,6 +4212,7 @@ impl Host {
                 coming: Mutex::default(),
                 mesh_batch: Mutex::default(),
                 used_descriptors: std::sync::atomic::AtomicBool::new(false),
+                peak_ops: std::sync::atomic::AtomicU32::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -6558,6 +6563,15 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.peak_ops.fetch_max(self.list.ops(), Ordering::Relaxed);
+    }
+
+    /// Whether this list's `ID3D12CommandAllocator` has grown past `max_ops`
+    /// (since `Reset()` retains peak backing memory, oversized allocators should
+    /// be dropped instead of recycled indefinitely on 16 GB hosts).
+    #[inline]
+    pub(crate) fn allocator_bloated(&self, max_ops: u32) -> bool {
+        max_ops > 0 && self.peak_ops.load(Ordering::Relaxed) > max_ops
     }
 
     /// Runs `work` on the dedicated `victory-aside` thread to find buffer
@@ -6630,6 +6644,7 @@ impl HostList {
             }
         }
         self.list.clear_held();
+        let _ = self.list.take_ops();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator

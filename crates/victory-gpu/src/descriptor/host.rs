@@ -2548,6 +2548,17 @@ impl HostHeap {
         }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        if (tag != VIEW_TAG || key == 0)
+            && self
+                .made_now
+                .get(index as usize)
+                .is_some_and(|n| n.load(std::sync::atomic::Ordering::Acquire) == 0)
+            && !bit_test(&self.has_texture, index)
+            && !bit_test(&self.has_placed, index)
+            && (!for_draw || !bit_test(&self.buffers, index))
+        {
+            return None;
+        }
         if tag == VIEW_TAG
             && key != 0
             && self
@@ -2996,19 +3007,33 @@ pub(crate) fn table_shadow_cache_line(frames: f64) {
     }
 }
 
-const HEAP_SHADOW_CACHE_SETS: usize = 64;
+const HEAP_SHADOW_CACHE_BITS: u32 = 9;
+const HEAP_SHADOW_CACHE_SETS: usize = 1 << HEAP_SHADOW_CACHE_BITS; // 512 sets × 2-way = 1024 entries
+const HEAP_SHADOW_CACHE_LRU_WORDS: usize = HEAP_SHADOW_CACHE_SETS / 64;
 const SHADOW_CACHE_CELL_SHIFT: u32 = 22; // 4 MiB address cell
 
 #[inline]
 fn extent_set(base: u64, width: u64) -> usize {
     let h = ((base >> 12) ^ (width >> 12).rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (h >> 58) as usize
+    (h >> (64 - HEAP_SHADOW_CACHE_BITS)) as usize
 }
 
 #[inline]
 fn cell_set(addr: u64) -> usize {
     let h = (addr >> SHADOW_CACHE_CELL_SHIFT).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (h >> 58) as usize
+    (h >> (64 - HEAP_SHADOW_CACHE_BITS)) as usize
+}
+
+#[inline]
+fn lru_get(bits: &[u64; HEAP_SHADOW_CACHE_LRU_WORDS], set: usize) -> usize {
+    ((bits[set >> 6] >> (set & 63)) & 1) as usize
+}
+
+#[inline]
+fn lru_set(bits: &mut [u64; HEAP_SHADOW_CACHE_LRU_WORDS], set: usize, val: usize) {
+    let word = &mut bits[set >> 6];
+    let shift = set & 63;
+    *word = (*word & !(1u64 << shift)) | ((val as u64 & 1) << shift);
 }
 
 /// `VICTORY_DESC_SYNC_BUFFER_FAST=1` (default off): in `sync_heaps`, handle deferred
@@ -3040,14 +3065,14 @@ pub(crate) fn desc_sync_buffer_fast_line(frames: f64) {
     }
 }
 
-/// 128-entry (64-set × 2-way PLRU) O(1) cache mapping both `(base, width)` extents
+/// 1024-entry (512-set × 2-way PLRU) O(1) cache mapping both `(base, width)` extents
 /// and 4 MiB-cell interval ranges `(shadow_start, shadow_len)` to their resolved
 /// `Shadow` for one worker or recording state.
 pub(crate) struct HeapShadowCache<S = std::sync::Arc<crate::shadow::Shadow>> {
     entries: Vec<[(u64, u64, u64, Option<S>); 2]>,
-    lru: u64,
+    lru: [u64; HEAP_SHADOW_CACHE_LRU_WORDS],
     ranges: Vec<[(u64, u64, Option<S>); 2]>,
-    ranges_lru: u64,
+    ranges_lru: [u64; HEAP_SHADOW_CACHE_LRU_WORDS],
     epoch: u64,
     hits: u64,
     misses: u64,
@@ -3063,9 +3088,9 @@ impl<S: Clone> HeapShadowCache<S> {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            lru: 0,
+            lru: [0; HEAP_SHADOW_CACHE_LRU_WORDS],
             ranges: Vec::new(),
-            ranges_lru: 0,
+            ranges_lru: [0; HEAP_SHADOW_CACHE_LRU_WORDS],
             epoch: 0,
             hits: 0,
             misses: 0,
@@ -3076,9 +3101,9 @@ impl<S: Clone> HeapShadowCache<S> {
     pub(crate) fn sync_epoch(&mut self, epoch: u64) {
         if self.epoch != epoch {
             self.entries.clear();
-            self.lru = 0;
+            self.lru = [0; HEAP_SHADOW_CACHE_LRU_WORDS];
             self.ranges.clear();
-            self.ranges_lru = 0;
+            self.ranges_lru = [0; HEAP_SHADOW_CACHE_LRU_WORDS];
             self.epoch = epoch;
         }
     }
@@ -3086,9 +3111,9 @@ impl<S: Clone> HeapShadowCache<S> {
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.lru = 0;
+        self.lru = [0; HEAP_SHADOW_CACHE_LRU_WORDS];
         self.ranges.clear();
-        self.ranges_lru = 0;
+        self.ranges_lru = [0; HEAP_SHADOW_CACHE_LRU_WORDS];
     }
 
     pub(crate) fn get_or_find(
@@ -3105,17 +3130,15 @@ impl<S: Clone> HeapShadowCache<S> {
         for (way, (eb, ew, off, shadow)) in self.entries[set].iter().enumerate() {
             if *eb == base && *ew == width && let Some(s) = shadow {
                 self.hits += 1;
-                let other = (way ^ 1) as u64;
-                self.lru = (self.lru & !(1u64 << set)) | (other << set);
+                lru_set(&mut self.lru, set, way ^ 1);
                 return Some((*off, s.clone()));
             }
         }
         self.misses += 1;
         let found = find(base, width)?;
-        let victim = ((self.lru >> set) & 1) as usize;
+        let victim = lru_get(&self.lru, set);
         self.entries[set][victim] = (base, width, found.0, Some(found.1.clone()));
-        let other = (victim ^ 1) as u64;
-        self.lru = (self.lru & !(1u64 << set)) | (other << set);
+        lru_set(&mut self.lru, set, victim ^ 1);
         Some(found)
     }
 
@@ -3140,18 +3163,16 @@ impl<S: Clone> HeapShadowCache<S> {
                 && let Some(s) = shadow
             {
                 self.hits += 1;
-                let other = (way ^ 1) as u64;
-                self.ranges_lru = (self.ranges_lru & !(1u64 << set)) | (other << set);
+                lru_set(&mut self.ranges_lru, set, way ^ 1);
                 return Some(s.clone());
             }
         }
         self.misses += 1;
         let (r_start, r_len, s) = find(addr, len)?;
         if r_start <= addr && r_start.saturating_add(r_len) >= end {
-            let victim = ((self.ranges_lru >> set) & 1) as usize;
+            let victim = lru_get(&self.ranges_lru, set);
             self.ranges[set][victim] = (r_start, r_len, Some(s.clone()));
-            let other = (victim ^ 1) as u64;
-            self.ranges_lru = (self.ranges_lru & !(1u64 << set)) | (other << set);
+            lru_set(&mut self.ranges_lru, set, victim ^ 1);
         }
         Some(s)
     }

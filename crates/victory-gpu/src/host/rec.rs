@@ -8,7 +8,7 @@
 //! program-order execution with far fewer D3D12 `ResourceBarrier` calls.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -33,6 +33,7 @@ static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     any: AtomicBool,
+    ops: AtomicU32,
     held: Mutex<Held>,
 }
 
@@ -41,8 +42,19 @@ impl Rec {
         Self {
             list,
             any: AtomicBool::new(false),
+            ops: AtomicU32::new(0),
             held: Mutex::new(Held(Vec::new())),
         }
+    }
+
+    #[inline]
+    pub(crate) fn ops(&self) -> u32 {
+        self.ops.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn take_ops(&self) -> u32 {
+        self.ops.swap(0, Relaxed)
     }
 
     /// Records `barriers` immediately when disabled, or buffers them to coalesce
@@ -124,6 +136,7 @@ impl std::ops::Deref for Rec {
     /// Returns the underlying list, flushing any buffered barriers first.
     #[inline]
     fn deref(&self) -> &ID3D12GraphicsCommandList {
+        self.ops.fetch_add(1, Relaxed);
         if self.any.load(Relaxed) {
             self.flush();
         }

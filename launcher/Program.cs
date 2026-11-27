@@ -848,8 +848,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM1).ToString("dd/MM HH:mm");
                 _m1Builds.Add(new BuildEntry
                 {
-                    Name = "Atual (v2.4.0)",
-                    Meta = "KLBF Lab 39 • RAM/VRAM Residency + Iluminação Direcional • " + dt,
+                    Name = "Atual (v2.5.0)",
+                    Meta = "KLBF Lab 39 • Fase 0+1: SkipTabled + Cache512 + AllocatorEvict + 4T • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor1Ps1,
                     ExePath = liveM1,
@@ -1118,7 +1118,7 @@ namespace VictoryLauncher
             try
             {
                 Directory.CreateDirectory(DataDir);
-                string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual (v2.4.0)";
+                string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual (v2.5.0)";
                 string buildNameM2 = (_selectedBuildM2 >= 0 && _selectedBuildM2 < _m2Builds.Count) ? _m2Builds[_selectedBuildM2].Name : "BigCheese-AMD v2.0";
                 File.WriteAllLines(ConfigPath, new[]
                 {
@@ -1296,7 +1296,7 @@ namespace VictoryLauncher
                 DrawEngineCard(
                     g, _eng1Rect,
                     L10n.T("MOTOR 1 · KLBF", "ENGINE 1 · KLBF"),
-                    "v2.4.0 • RAM/VRAM + Visual",
+                    "v2.5.0 • Fase 0+1 Lockless/RAM",
                     L10n.T("PRINCIPAL", "MAIN"), UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng2Rect,

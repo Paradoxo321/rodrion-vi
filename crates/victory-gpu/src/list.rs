@@ -316,6 +316,44 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Maximum per-list command ops high-water mark allowed to stay in `IDLE`
+/// (`VICTORY_LIST_POOL_MAX_OPS`, default `8192`; `0` disables eviction).
+#[cfg(windows)]
+fn allocator_max_ops() -> u32 {
+    static MAX_OPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX_OPS.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_MAX_OPS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8192)
+    })
+}
+
+/// Drops excess idle command lists/allocators when host RAM is tight or pressured.
+#[cfg(windows)]
+pub(crate) fn trim_idle_under_pressure() {
+    const KEEP: usize = 64;
+    let dropped: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() <= KEEP {
+            return;
+        }
+        let cut = idle.0.len() - KEEP;
+        let out: Vec<Idle> = idle.0.drain(..cut).collect();
+        for Idle(_, bytes) in &out {
+            idle.1 = idle.1.saturating_sub(*bytes);
+        }
+        out
+    };
+    if !dropped.is_empty() {
+        tracing::info!(
+            dropped = dropped.len(),
+            kept = KEEP,
+            "residency: trimmed idle host command list/allocator pool under RAM pressure"
+        );
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -325,12 +363,18 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let max_ops = allocator_max_ops();
+    let tight = crate::residency::tight_ram();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
         let most = idle_most();
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most.0 {
+        let cap_lists = if tight { most.0.min(128) } else { most.0 };
+        if !ran.contains(&i)
+            || host.allocator_bloated(max_ops)
+            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= cap_lists
+        {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -338,7 +382,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < most.0 && idle.1 + bytes <= most.1 {
+        if idle.0.len() < cap_lists && idle.1 + bytes <= most.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
