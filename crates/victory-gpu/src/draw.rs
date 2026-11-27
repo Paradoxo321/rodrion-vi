@@ -864,7 +864,7 @@ fn heap_buffer_pass(
                 }
                 if crate::fabric::on() && shadow.is_zero_copy() {
                     crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
-                    ranges.keep_zero_copy(index, rec, entry, unordered);
+                    ranges.forget(index);
                     continue;
                 }
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
@@ -937,7 +937,7 @@ fn heap_buffer_pass(
             let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
             if crate::fabric::on() && shadow.is_zero_copy() {
                 crate::fabric::STATS[1].fetch_add(1, Ordering::Relaxed);
-                ranges.keep_zero_copy(index, rec, entry, unordered);
+                ranges.forget(index);
                 continue;
             }
             let key = std::sync::Arc::as_ptr(&shadow) as usize;

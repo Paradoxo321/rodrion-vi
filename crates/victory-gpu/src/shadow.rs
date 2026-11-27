@@ -4798,7 +4798,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
-        if (!big || (crate::fabric::on() && size <= (16 << 20)))
+        if (!big || (crate::fabric::on() && size <= (2 << 20)))
             && let Some(placed) = crate::inplace::place_for(key.0, len, false)
         {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));

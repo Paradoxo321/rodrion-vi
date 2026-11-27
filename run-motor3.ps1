@@ -102,10 +102,10 @@ if (-not $Safe) {
     $env:VICTORY_BIND_CACHE = "1"
     $env:VICTORY_DECLARE_ONCE = "1"
     $env:VICTORY_GPU_CBV = "1"
-    # Rodrion-VI v2.0.0: Espelho Fisico Real via Chunks 64 MiB committed (OpenExistingHeapFromFileMapping)
-    # Mantem VICTORY_SECTION_VIEWS=0 para NAO mapear 6.1 GiB de uma vez (so abre chunks de 64 MiB ativos!).
+    # Rodrion-VI v2.1.0: Espelho Fisico Real via Chunks 8 MiB committed (-3 GB RAM pinada vs 64 MiB!)
+    # Mantem VICTORY_SECTION_VIEWS=0 para NAO mapear 6.1 GiB de uma vez (so abre chunks de 8 MiB ativos!).
     $env:VICTORY_POOL_COMMIT = if ($NoUnifiedMemory) { "0" } else { "1" }
-    $env:VICTORY_POOL_COMMIT_MB = "64"
+    $env:VICTORY_POOL_COMMIT_MB = "8"
     $env:VICTORY_UMA_POOL = "0"
     if ($NoUnifiedMemory) {
         $env:VICTORY_TILED_POOL = "0"
@@ -115,7 +115,7 @@ if (-not $Safe) {
         $env:VICTORY_TILED_POOL = "1"
         $env:VICTORY_TILED_POOL_MB = "2560"
         $env:VICTORY_INPLACE = "2"
-        $env:VICTORY_INPLACE_MB = "5120"
+        $env:VICTORY_INPLACE_MB = "3584"
         $env:VICTORY_DIRECT_DMA = "1"
     }
     $env:VICTORY_REBAR = "1"
@@ -262,7 +262,7 @@ if ($CpuGpuBoost -and -not $Safe) {
         $env:VICTORY_TEXTURE_ADAPTIVE_LOAD_MS   = "28"
         $env:VICTORY_TEXTURE_ADAPTIVE_THRESHOLD = "400"
     } else {
-        $env:VICTORY_TEXTURE_ADAPTIVE_STEADY_MS = "10"
+        $env:VICTORY_TEXTURE_ADAPTIVE_STEADY_MS = "12"
         $env:VICTORY_TEXTURE_ADAPTIVE_LOAD_MS   = "22"
         $env:VICTORY_TEXTURE_ADAPTIVE_THRESHOLD = "600"
     }
@@ -291,6 +291,7 @@ if ($CpuGpuBoost -and -not $Safe) {
     $env:VICTORY_UNDER_FUSED                = "1"
     $env:VICTORY_METER_THREAD               = "1"
     $env:VICTORY_SKIP_WC_BACK               = "1"
+    $env:VICTORY_SKIP_WC_MIN_KB             = "64"
     $env:VICTORY_MERGE_AVX2                 = "1"
     $env:VICTORY_PROCESS_PRIO               = "1"
     $env:VICTORY_PORT_CBV                   = "1"
@@ -313,10 +314,10 @@ $EffectiveDropMips = if ($HighGraphics) { 0 } elseif ($LiteGraphics) { 3 } else 
 $env:VICTORY_TEXTURE_DROP_MIPS = "$EffectiveDropMips"
 $env:VICTORY_TEXTURE_SHORT = "1"
 $env:VICTORY_TEXTURE_SHORT_PERCENT = "97"
-$env:VICTORY_TEXTURE_SHORT_SIDE = if ($HighGraphics) { "256" } elseif ($LiteGraphics) { "64" } else { "128" }
-$env:VICTORY_TEXTURE_ROOM_PERCENT = if ($HighGraphics) { "92" } else { "90" }
+$env:VICTORY_TEXTURE_SHORT_SIDE = if ($HighGraphics) { "256" } elseif ($LiteGraphics) { "128" } else { "256" }
+$env:VICTORY_TEXTURE_ROOM_PERCENT = if ($HighGraphics) { "94" } else { "93" }
 $env:VICTORY_TEXTURE_HASH_EVERY = if ($CpuGpuBoost -and -not $Safe) { "64" } else { "32" }
-$env:VICTORY_VRAM_IDLE_MS = if ($HighGraphics) { "4000" } else { "3000" }
+$env:VICTORY_VRAM_IDLE_MS = if ($HighGraphics) { "15000" } else { "12000" }
 $env:VICTORY_BAKE_SOURCES_FIRST = "1"
 $env:VICTORY_BAKE_ROOM_PERCENT = "96"
 $env:VICTORY_BAKE_TEXTURES_MS = "10000"
@@ -371,7 +372,7 @@ $ModeDesc = if ($SeriesX) {
 } else {
     "Series S + AMD FSR 2.4 ($ResTag)"
 }
-Write-Host "Iniciando GTA VI RODRION-VI v2.0.0 ZERO-COPY [$ModeDesc | PhysicalMirror=64MB | InlineMirror=1 | ZeroCopy<=16MB | ${WideThreads}T]" -ForegroundColor Cyan
+Write-Host "Iniciando GTA VI RODRION-VI v2.1.0 ZERO-COPY [$ModeDesc | PhysicalMirror=8MB | AsyncInlineMirror | ZeroCopy<=2MB | VegFix]" -ForegroundColor Cyan
 Write-Host "Cache: $CacheStatus | Log: $LogFile" -ForegroundColor Green
 $ErrorActionPreference = "Continue"
 try {

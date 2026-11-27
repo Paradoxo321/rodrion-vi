@@ -1944,7 +1944,7 @@ impl HostHeap {
                 // completely (notify `changed` only once if it previously held a
                 // non-zero-copy buffer so `Picked` forgets it).
                 let prev = slot_word.fetch_and(!mask, std::sync::atomic::Ordering::Relaxed);
-                (prev & mask) != 0
+                !from_heap_pass && (prev & mask) != 0
             } else if stride.is_some() {
                 let prev = slot_word.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
                 let inserted = (prev & mask) == 0;
@@ -2491,14 +2491,6 @@ impl HostHeap {
         if !view.is_buffer() {
             return false;
         }
-        // Rodrion-VI: if the buffer lies in MemoryFabric/in_place, materialize it
-        // immediately in `mirror_inner_words` (inline mirror hook) instead of
-        // deferring it with a null descriptor to `heap_buffer_pass`.
-        if crate::fabric::on()
-            && buffer_range(&view).is_some_and(|(a, l)| l > 0 && crate::fabric::contains(a, l))
-        {
-            return false;
-        }
         let kind = null_kind(&view);
         if kind == 0
             || !null_skip()
@@ -2617,11 +2609,13 @@ impl HostHeap {
                 return None;
             };
             if made[pos] != key {
-                // Rodrion-VI (`VICTORY_MOTOR3=1`) Inline Descriptor Mirror Hook:
-                // if this buffer view points into a zero-copy MemoryFabric/in_place
-                // region (~1.5 ns lock-free check), mirror its D3D12 descriptor
-                // right now and remove it from `self.buffers`/`heap_buffer_pass`.
-                let fabric_mirrored = crate::fabric::on()
+                // Rodrion-VI (`VICTORY_MOTOR3=1`) Async/Draw Inline Descriptor Mirror Hook:
+                // only when called on `victory-aside` (`from_heap_pass`) or `for_draw`,
+                // materialize zero-copy MemoryFabric/in_place descriptors immediately and
+                // strip them from `self.buffers`/`heap_buffer_pass`, keeping main-thread
+                // `sync_heaps` on its ~1.2 ms lock-free path.
+                let fabric_mirrored = (for_draw || from_heap_pass)
+                    && crate::fabric::on()
                     && view.is_buffer()
                     && buffer_range(&view).is_some_and(|(a, l)| l > 0 && crate::fabric::contains(a, l));
                 // Views of other textures in the memory this one describes
@@ -4183,7 +4177,11 @@ fn keep_views() -> bool {
 fn same_placed_texture(a: &View, b: &View) -> bool {
     match (a, b) {
         (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
-            resource[0] != 1 && resource == other && desc[10..12] == other_desc[10..12]
+            resource[0] != 1
+                && desc[10..12] == other_desc[10..12]
+                && resource[0..7] == other[0..7]
+                && (resource[7] & 0xFFFF) == (other[7] & 0xFFFF)
+                && resource[8..14] == other[8..14]
         }
         _ => false,
     }

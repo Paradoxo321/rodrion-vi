@@ -457,6 +457,7 @@ impl<C: Clone> Picked<C> {
     /// Rodrion-VI (`VICTORY_MOTOR3=1`): records a zero-copy slot's descriptor
     /// `record` so `plan_ex` skips it whenever unchanged, without inserting
     /// into `self.copies` or merging refresh spans.
+    #[allow(dead_code)]
     pub(crate) fn keep_zero_copy(
         &mut self,
         slot: u32,
