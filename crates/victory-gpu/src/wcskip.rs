@@ -71,9 +71,8 @@ fn in_wc(map: &BTreeMap<usize, usize>, (from, to): (usize, usize)) -> bool {
         .is_some_and(|(&base, &len)| base.checked_add(len).is_some_and(|end| to <= end))
 }
 
-/// Lock-free-reader check used by `card_before` (Rodrion-VI) to avoid recording
-/// useless GPU hash/compare compute passes and global UAV barriers on
-/// write-combining (`0x400`) VRAM buffers `>= min_bytes()`.
+/// Lock-free-reader check for write-combining (`0x400`) VRAM buffers `>= min_bytes()`.
+#[allow(dead_code)]
 pub(crate) fn is_wc_range(buffer_len: u64, declared: (usize, usize)) -> bool {
     if !skip_wc_back() || buffer_len < min_bytes() || declared.0 >= declared.1 {
         return false;

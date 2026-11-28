@@ -4642,10 +4642,10 @@ impl Host {
                     && shadow.carded()
                 {
                     let range = (*address, *address + *len);
-                    if crate::fabric::on() && crate::wcskip::is_wc_range(shadow.len, range) {
-                        crate::fabric::STATS[7].fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
+                    // Rodrion-VI v2.6.0: do NOT skip `card_before` for WC buffers here —
+                    // skipping card hashes/compares dropped 47-49 compute buffers/frame
+                    // (hair/lighting), breaking visuals especially after unpausing.
+                    // `VICTORY_SKIP_WC_BACK=1` still safely filters CPU readbacks in `skip_back`.
                     match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
                         Some((_, ranges)) => {
                             if !ranges.contains(&range) {

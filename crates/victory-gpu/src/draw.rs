@@ -387,6 +387,46 @@ pub(crate) struct State {
     /// Dynamic descriptor table starts `(root_slot, byte_offset)` built for the
     /// last dispatch tracked by `crate::ambient`.
     ambient_tables: Vec<(u8, u32)>,
+    /// (`VICTORY_BIND_FILTER=1`) Last root arguments handed to the host command list
+    /// (`[graphics, compute]`), cleared whenever `host_roots` changes or resets.
+    given_roots: [Vec<GivenRoot>; 2],
+}
+
+/// (`VICTORY_BIND_FILTER=1`, ported from `VIctory-RX7600` / Fox C2, zero-alloc inline):
+/// skips redundant `Set{Graphics,Compute}Root*` D3D12 driver calls when a draw re-binds
+/// the exact same root constants, root view address, or descriptor table handle.
+pub(crate) fn bind_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_FILTER").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_BIND_FILTER=1`) `[given, skipped]` root argument counters.
+static BIND_FILTER_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[inline]
+fn note_bind_filter(same: bool) {
+    let n = BIND_FILTER_STATS[usize::from(same)].fetch_add(1, Ordering::Relaxed) + 1;
+    if !same && n.is_multiple_of(1 << 20) {
+        let skipped = BIND_FILTER_STATS[1].load(Ordering::Relaxed);
+        let pct = skipped as f64 * 100.0 / (n + skipped) as f64;
+        tracing::info!(
+            "bind filter (VICTORY_BIND_FILTER=1), since the start: root arguments given {n}, skipped unchanged {skipped} ({pct:.1}%)"
+        );
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Default)]
+enum GivenRoot {
+    #[default]
+    None,
+    /// Inline root constants (`<= 64` dwords = 256 B, zero heap allocation).
+    SmallWords([u32; 64], u8),
+    /// Fallback for `> 64` dwords.
+    BigWords(Vec<u32>),
+    /// Root view: kind (`0`=CBV, `1`=SRV, `2`=UAV) and host GPU virtual address.
+    View(u8, u64),
+    /// Descriptor table's host GPU descriptor handle pointer.
+    Table(u64),
 }
 
 /// (`VICTORY_TABLE_MEMO`) A table entry as `readable` takes it: descriptor
@@ -1078,6 +1118,84 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_targets = None;
+        self.clear_given(None);
+    }
+
+    #[inline]
+    fn clear_given(&mut self, compute: Option<bool>) {
+        match compute {
+            Some(c) => {
+                for g in &mut self.given_roots[usize::from(c)] {
+                    *g = GivenRoot::None;
+                }
+            }
+            None => {
+                for side in &mut self.given_roots {
+                    for g in side {
+                        *g = GivenRoot::None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate_given(&mut self, compute: bool, param: u32) {
+        if let Some(slot) = self.given_roots[usize::from(compute)].get_mut(param as usize) {
+            *slot = GivenRoot::None;
+        }
+    }
+
+    #[inline]
+    fn same_root(&mut self, compute: bool, param: u32, value: GivenRoot) -> bool {
+        if !bind_filter() {
+            return false;
+        }
+        let roots = &mut self.given_roots[usize::from(compute)];
+        let p = param as usize;
+        if roots.len() <= p {
+            roots.resize(p + 1, GivenRoot::None);
+        }
+        let same = roots[p] == value;
+        if !same {
+            roots[p] = value;
+        }
+        note_bind_filter(same);
+        same
+    }
+
+    #[inline]
+    fn same_root_words(&mut self, compute: bool, param: u32, values: &[u32]) -> bool {
+        if !bind_filter() {
+            return false;
+        }
+        let roots = &mut self.given_roots[usize::from(compute)];
+        let p = param as usize;
+        if roots.len() <= p {
+            roots.resize(p + 1, GivenRoot::None);
+        }
+        let same = match &roots[p] {
+            GivenRoot::SmallWords(buf, len) => &buf[..usize::from(*len)] == values,
+            GivenRoot::BigWords(v) => v.as_slice() == values,
+            _ => false,
+        };
+        if !same {
+            if values.len() <= 64 {
+                let mut buf = [0u32; 64];
+                buf[..values.len()].copy_from_slice(values);
+                roots[p] = GivenRoot::SmallWords(buf, values.len() as u8);
+            } else {
+                match &mut roots[p] {
+                    GivenRoot::BigWords(v) => {
+                        v.clear();
+                        v.extend_from_slice(values);
+                    }
+                    r => *r = GivenRoot::BigWords(values.to_vec()),
+                }
+            }
+        }
+        note_bind_filter(same);
+        same
     }
 
     pub(crate) fn reset(&mut self, pipeline: This) {
@@ -1338,6 +1456,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_targets = None;
+        self.clear_given(None);
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1644,6 +1763,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.clear_given(None);
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -1664,6 +1784,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.clear_given(Some(compute));
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1707,7 +1828,17 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = vec![0u32; dwords as usize];
+                // Rodrion-VI v2.6.0: stack-allocated root constants (<= 64 dwords = 256 B)
+                // eliminate ~10k heap malloc/free calls per frame on recording threads.
+                let n = dwords as usize;
+                let mut stack_buf = [0u32; 64];
+                let mut heap_buf = Vec::new();
+                let values: &mut [u32] = if n <= 64 {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf.resize(n, 0);
+                    &mut heap_buf
+                };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
@@ -1722,12 +1853,14 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                if !self.same_root_words(compute, param, values) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -1736,13 +1869,15 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
+                            if !self.same_root(compute, param, GivenRoot::View(1, m.directory)) {
+                                // SAFETY: an open list; the directory lives as
+                                // long as the process and the list holds it.
+                                unsafe {
+                                    if compute {
+                                        l.SetComputeRootShaderResourceView(param, m.directory);
+                                    } else {
+                                        l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                    }
                                 }
                             }
                         }
@@ -1754,13 +1889,17 @@ impl State {
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                if !self.same_root(compute, param, GivenRoot::View(1, gpu)) {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -1799,13 +1938,15 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                    if !self.same_root(compute, param, GivenRoot::View(u8::from(srv), gpu)) {
+                        // SAFETY: an open list; the address is in live memory.
+                        unsafe {
+                            match (compute, srv) {
+                                (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                                (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                                (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                                (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                            }
                         }
                     }
                 }
@@ -1814,13 +1955,15 @@ impl State {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                        if !self.same_root(compute, param, GivenRoot::View(2, m.faults)) {
+                            // SAFETY: an open list; the buffer lives as long as
+                            // the process and the list holds it.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootUnorderedAccessView(param, m.faults);
+                                } else {
+                                    l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                                }
                             }
                         }
                     }
@@ -1900,12 +2043,14 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+            if !self.same_root(compute, param, GivenRoot::View(2, gpu)) {
+                // SAFETY: an open list; the address is in a live buffer.
+                unsafe {
+                    if compute {
+                        list.list.SetComputeRootUnorderedAccessView(param, gpu);
+                    } else {
+                        list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+                    }
                 }
             }
             return true;
@@ -1951,12 +2096,14 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if !self.same_root(compute, param, GivenRoot::Table(handle.ptr)) {
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -2035,12 +2182,14 @@ impl State {
             list.buffer_state(&s.buffer, crate::host::BUFFER_READ);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if !self.same_root(compute, param, GivenRoot::Table(handle.ptr)) {
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -2838,6 +2987,7 @@ impl State {
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
+                self.invalidate_given(true, param);
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
@@ -2850,6 +3000,7 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
+            self.clear_given(None);
         }
     }
 
@@ -4063,6 +4214,7 @@ impl State {
             if opened {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.clear_given(Some(true));
             }
             Some((bounded, at))
         } else {
@@ -4124,6 +4276,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.clear_given(Some(true));
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -4171,6 +4324,7 @@ impl State {
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
+                self.invalidate_given(true, *param);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
@@ -4197,6 +4351,7 @@ impl State {
                 self.host_pipeline = 0;
                 self.host_roots = [0; 2];
                 self.host_heaps = [0; 2];
+                self.clear_given(None);
             }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
