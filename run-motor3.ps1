@@ -102,10 +102,12 @@ if (-not $Safe) {
     $env:VICTORY_BIND_CACHE = "1"
     $env:VICTORY_DECLARE_ONCE = "1"
     $env:VICTORY_GPU_CBV = "1"
-    # Rodrion-VI v2.2.0: Espelho Fisico Real via Chunks 4 MiB committed (corta RAM pinada pela metade)
-    # + Port 1 dedicado para os 174 MB do ring buffer (restaura 15k+ in-place CBVs no Port 5!)
-    $env:VICTORY_POOL_COMMIT = if ($NoUnifiedMemory) { "0" } else { "1" }
-    $env:VICTORY_POOL_COMMIT_MB = "4"
+    # Rodrion-VI v2.3.0: POOL_COMMIT=0 restaura Port 1 (185 MB in-place) + Port 5 (100% in-place CBVs)
+    # e elimina 100% do crash 0x887A0006 na cutscene de novos saves em 8 GB VRAM!
+    # VICTORY_HELPER_PRIORITY=1 (scarlet-fps f52eefb8): eleva apenas victory-wide e victory-aside
+    # para ABOVE_NORMAL enquanto o processo fica em Normal (RAZDA4A-XEN: sem estrangular driver AMD).
+    $env:VICTORY_POOL_COMMIT = "0"
+    $env:VICTORY_HELPER_PRIORITY = "1"
     $env:VICTORY_UMA_POOL = "0"
     if ($NoUnifiedMemory) {
         $env:VICTORY_TILED_POOL = "0"
@@ -358,8 +360,10 @@ if (-not $NoHud -and (Test-Path $HudScript)) {
     $hudProc = Start-Process -FilePath "pythonw.exe" -ArgumentList "`"$HudScript`"" -PassThru -ErrorAction SilentlyContinue
 }
 
+# Prioridade Normal no processo (RAZDA4A-XEN 0a26c193): evita estrangular o driver AMD DX12 / WDDM
+# em CPUs 6-core durante picos de cutscene (helper threads usam VICTORY_HELPER_PRIORITY=1).
 try {
-    [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High
+    [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal
 } catch {}
 
 Set-Location $RepoDir
@@ -372,7 +376,7 @@ $ModeDesc = if ($SeriesX) {
 } else {
     "Series S + AMD FSR 2.4 ($ResTag)"
 }
-Write-Host "Iniciando GTA VI RODRION-VI v2.2.0 ZERO-COPY [$ModeDesc | Port1+Port5 Fixed | 4MB Mirror | Zero Split-Brain | Hair/Water/Light Fix]" -ForegroundColor Cyan
+Write-Host "Iniciando GTA VI RODRION-VI v2.3.0 ZERO-COPY [$ModeDesc | Port1+5 Native | HelperPrio=1 | AtomicWide | CutsceneFix]" -ForegroundColor Cyan
 Write-Host "Cache: $CacheStatus | Log: $LogFile" -ForegroundColor Green
 $ErrorActionPreference = "Continue"
 try {

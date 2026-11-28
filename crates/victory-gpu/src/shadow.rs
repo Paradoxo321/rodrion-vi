@@ -1618,6 +1618,17 @@ fn workers() -> &'static Workers {
         let n = wide_threads();
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+                // Port from clankenjoyer/scarlet-fps (f52eefb8): raise helper thread priority
+                // above normal on 6-core CPUs when VICTORY_HELPER_PRIORITY=1 so the submitting
+                // thread never stalls waiting on normal-priority workers.
+                if std::env::var_os("VICTORY_HELPER_PRIORITY").is_some_and(|v| v == "1") {
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::SetThreadPriority(
+                            windows::Win32::System::Threading::GetCurrentThread(),
+                            windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+                        );
+                    }
+                }
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {
@@ -1651,19 +1662,23 @@ fn wide(jobs: Vec<Job>) {
         return;
     }
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // Port from clankenjoyer/scarlet-fps (86275ed2): lock-free AtomicUsize countdown
+    // with Condvar only locked on the final job, eliminating 6-thread mutex contention
+    // at the end of every `wide_run`.
+    let left = Arc::new(std::sync::atomic::AtomicUsize::new(jobs.len()));
+    let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let left = left.clone();
+            let done = done.clone();
             queue.push_back(Box::new(move || {
                 let prev = IN_WIDE.with(|c| c.replace(true));
                 job();
                 IN_WIDE.with(|c| c.set(prev));
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    *done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    done.1.notify_all();
                 }
             }));
         }
@@ -1676,9 +1691,17 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    for _ in 0..128 {
+        if left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    if left.load(Ordering::Acquire) > 0 {
+        let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            finished = done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 

@@ -94,7 +94,17 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> Arc
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("victory-aside".into())
-            .spawn(move || jobs.into_iter().for_each(|job| job()))
+            .spawn(move || {
+                if std::env::var_os("VICTORY_HELPER_PRIORITY").is_some_and(|v| v == "1") {
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::SetThreadPriority(
+                            windows::Win32::System::Threading::GetCurrentThread(),
+                            windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+                        );
+                    }
+                }
+                jobs.into_iter().for_each(|job| job())
+            })
             .ok()
             .map(|_| Mutex::new(send))
     });
