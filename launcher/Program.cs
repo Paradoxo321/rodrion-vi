@@ -856,8 +856,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
                 _m3Builds.Add(new BuildEntry
                 {
-                    Name = "Rodrion-VI (v2.7.0)",
-                    Meta = "Renderer 6 TAA + Hair/VisualFix + TexBackGuard (6700XT/Sh1tGPU) • " + dt,
+                    Name = "Rodrion-VI (v2.7.1)",
+                    Meta = "Renderer 6 TAA + WhiteScreenFix + VRAM LRU + TexBackGuard • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor3Ps1,
                     ExePath = liveM3,
@@ -881,15 +881,19 @@ namespace VictoryLauncher
                     string meta = ReadCommitMeta(Path.Combine(dir, "VERSION.txt"));
                     if (string.IsNullOrEmpty(meta)) meta = "Backup • " + dt;
                     else meta = meta + " • " + dt;
+                    // Cada backup roda com o SEU proprio run-motor3.ps1 (flags da epoca);
+                    // so cai no script atual se o backup nao tiver um.
+                    string ownPs1 = Path.Combine(dir, "run-motor3.ps1");
+                    string backupPs1 = File.Exists(ownPs1) ? ownPs1 : Motor3Ps1;
                     _m3Builds.Add(new BuildEntry
                     {
                         Name = "Motor 3 " + ver,
                         Meta = meta,
                         Badge = "BACKUP",
-                        ScriptPath = Motor3Ps1,
+                        ScriptPath = backupPs1,
                         ExePath = exe,
                         IsLegacyGLeaf = false,
-                        Available = File.Exists(Motor3Ps1)
+                        Available = File.Exists(backupPs1)
                     });
                 }
             }

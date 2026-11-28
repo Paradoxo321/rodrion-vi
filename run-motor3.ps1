@@ -159,7 +159,10 @@ if (-not $Safe) {
     $env:VICTORY_MERGE_DWORDS = "1"
     $env:VICTORY_SECTION_VIEWS = "0"
     $env:VICTORY_PIPELINES_FIRST = "0"
-    $env:VICTORY_TEXTURE_LRU = "0"
+    # v2.7.1: LRU real de VRAM. Quando a placa passa do limite, as texturas ociosas mais
+    # antigas saem primeiro (as usadas no frame atual, como cabelo/rosto, nunca saem).
+    # Corrige os 17.000+ "card has no room for new ones" (texturas de perto/cabelo faltando).
+    $env:VICTORY_TEXTURE_LRU = "1"
     if ($SkipMovies -and $SkipMovies -ne "0" -and $SkipMovies -ne "off") {
         $env:VICTORY_SKIP_MOVIES = $SkipMovies
     }
@@ -291,7 +294,9 @@ if ($CpuGpuBoost -and -not $Safe) {
     $env:VICTORY_CARD_STEPS_INPLACE         = "1"
     $env:VICTORY_PORT_DESCRIPTORS           = "1"
     $env:VICTORY_SYNC_IN_PLACE              = "1"
-    $env:VICTORY_TEX_STATIC_BACKOFF         = "1"
+    # v2.7.1: desligado. Pulava a re-verificacao periodica de texturas "estaticas" e deixava
+    # passar mudancas que nenhum guard viu (texturas/iluminacao desatualizadas). Custo: ~18 hashes/frame.
+    $env:VICTORY_TEX_STATIC_BACKOFF         = "0"
     $env:VICTORY_TEX_PASS_TOTAL_BUDGET      = "0"
     $env:VICTORY_UNDER_FUSED                = "1"
     $env:VICTORY_METER_THREAD               = "1"
@@ -325,7 +330,11 @@ $env:VICTORY_TEXTURE_SHORT_PERCENT = "97"
 $env:VICTORY_TEXTURE_SHORT_SIDE = if ($HighGraphics) { "512" } elseif ($LiteGraphics) { "256" } else { "512" }
 $env:VICTORY_TEXTURE_ROOM_PERCENT = if ($HighGraphics) { "92" } else { "91" }
 $env:VICTORY_TEXTURE_HASH_EVERY = "32"
-$env:VICTORY_VRAM_IDLE_MS = if ($HighGraphics) { "35000" } else { "30000" }
+# v2.7.1: CAUSA RAIZ do "no room for new ones". VRAM_IDLE_MS e um PISO: com 30000 nenhuma
+# textura ociosa podia sair da VRAM antes de 30 s, mesmo com a placa lotada, e as texturas
+# novas (de perto, cabelo) eram recusadas. Sem a variavel o runtime escala sozinho:
+# 5 s normal, 2,5 s acima de 75% e 1 s acima de 85% do orcamento da RX 6600.
+Remove-Item Env:VICTORY_VRAM_IDLE_MS -ErrorAction SilentlyContinue
 $env:VICTORY_BAKE_SOURCES_FIRST = "1"
 $env:VICTORY_BAKE_ROOM_PERCENT = "96"
 $env:VICTORY_BAKE_TEXTURES_MS = "10000"
@@ -368,6 +377,15 @@ if (-not $SeriesX) {
         # (CS_TAA2_Resolve, ~5 ms) no lugar dos 11 passes do FidelityFX FSR (~105 ms), sem
         # ghosting/flicker do FFX e sem carregar DLLs externas de FSR.
         $env:VICTORY_UPSCALER = "6"
+        # v2.7.1 (FIX TELA BRANCA): o FSR de PC fica sempre disponivel como rede de seguranca.
+        # Se o patch do Renderer 6 nao for aplicado (exe antigo / build diferente), o jogo
+        # escolhe o FSR e cai no nosso FSR de PC em vez da DLL de FSR do console (tela branca).
+        # Com o patch aplicado o jogo nunca chama o FSR e a DLL nem e carregada (lazy).
+        if (Test-Path (Join-Path $FfxDir "amd_fidelityfx_loader_dx12.dll")) {
+            $env:VICTORY_FFX_DIR = $FfxDir
+        } else {
+            $env:VICTORY_FFX_SIMPLE = "1"
+        }
     }
 }
 
@@ -391,7 +409,7 @@ $ModeDesc = if ($SeriesX) {
 } else {
     "Series S + Renderer 6 TAA ($ResTag)"
 }
-Write-Host "Iniciando GTA VI RODRION-VI v2.7.0 ZERO-COPY [$ModeDesc | Hair/VisualFix | TexBackGuard | 512Tex]" -ForegroundColor Cyan
+Write-Host "Iniciando GTA VI RODRION-VI v2.7.1 ZERO-COPY [$ModeDesc | WhiteScreenFix | VRAM-LRU | TexBackGuard | 512Tex]" -ForegroundColor Cyan
 Write-Host "Cache: $CacheStatus | Log: $LogFile" -ForegroundColor Green
 $ErrorActionPreference = "Continue"
 try {
