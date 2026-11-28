@@ -2861,7 +2861,9 @@ impl State {
         p: &crate::pipeline::host::HostPipeline,
         role: crate::ambient::Role,
     ) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, REFLECTIONS_RESOLVE, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, REFLECTIONS_RESOLVE, REFLECTIONS_SCREEN, Role, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -2876,10 +2878,11 @@ impl State {
                 })
             }),
             Role::Reflected => entry(ResourceType::Uav, REFLECTIONS),
+            Role::ReflectScreen => entry(ResourceType::Uav, REFLECTIONS_SCREEN),
         };
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air | Role::Reflect | Role::Reflected => image,
+            Role::Radiance | Role::Air | Role::Reflect | Role::Reflected | Role::ReflectScreen => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");

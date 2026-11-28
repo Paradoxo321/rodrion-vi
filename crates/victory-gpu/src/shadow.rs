@@ -1691,7 +1691,9 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    for _ in 0..128 {
+    // Brief spin (16 iters) covers sub-microsecond completion without burning CPU
+    // or starving game/OS/DirectStorage threads on 6-core CPUs under contention.
+    for _ in 0..16 {
         if left.load(Ordering::Acquire) == 0 {
             return;
         }

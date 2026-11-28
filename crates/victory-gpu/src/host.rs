@@ -23,16 +23,18 @@ mod awake;
 pub(crate) mod rec;
 
 /// Resource states without the console's own bits (compression hints from
-/// bit 25 up), which the host rejects.
+/// bit 25 up, plus Scarlett's `D3D12_RESOURCE_STATE_PRESENT = 0x100000` which
+/// is `COMMON = 0` on PC D3D12 — GDKX Section 1.1).
 pub(crate) fn pc_state(state: u32) -> u32 {
-    state & 0x01ff_ffff
+    const SCARLETT_PRESENT: u32 = 0x0010_0000;
+    (state & 0x01ff_ffff) & !SCARLETT_PRESENT
 }
 
 /// A console state as a host texture state: PC bits only, and none of the
 /// buffer-only ones the console allows on textures (vertex, constant and
-/// index buffer, stream out, indirect arguments, as in "generic read").
+/// index buffer, stream out, indirect arguments, RT acceleration structure).
 pub(crate) fn texture_state(state: u32) -> u32 {
-    const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x100 | 0x200;
+    const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x100 | 0x200 | 0x0040_0000;
     pc_state(state) & !BUFFER_ONLY
 }
 

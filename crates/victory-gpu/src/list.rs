@@ -824,7 +824,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
+        // GDKX Section 1.2: PC D3D12 rejects any non-zero Flags (such as
+        // PREVENT_PIPELINE_FLUSH 0x10000 or split UAV flags) on ALIASING and
+        // UAV barriers, and split UAV BEGIN_ONLY is a no-op hint on PC.
         1 => Some(Barrier {
+            flags: 0,
             first: if b.first.is_null() {
                 b.first
             } else {
@@ -837,20 +841,27 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        2 => {
+            const BEGIN_ONLY: u32 = 1;
+            if b.flags & BEGIN_ONLY != 0 {
+                return None;
+            }
+            Some(Barrier {
+                flags: 0,
+                first: if b.first.is_null() {
+                    b.first
+                } else {
+                    // A depth texture's unordered access is its colour twin's
+                    // (the host gives the depth texture none): the barrier is
+                    // on the texture shaders write.
+                    match crate::resource::twin_resource(b.first) {
+                        Some(twin) => twin.as_raw().cast_const().cast(),
+                        None => host(b.first)?,
+                    }
+                },
+                ..*b
+            })
+        }
         _ => None,
     }
 }
