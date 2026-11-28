@@ -21,6 +21,7 @@
     [switch]$HighGraphics,
     [string]$Keymap = "",
     [string]$ExePath = "",
+    [string]$GameExe = "",
     [switch]$DiscordRpc,
     [string]$DiscordAppId = "",
     [switch]$DiscordHideTitle,
@@ -30,7 +31,7 @@
 $DownloadsDir = Join-Path $env:USERPROFILE "Downloads"
 $DataDir = Join-Path $DownloadsDir "victory-data"
 $RepoDir = if ($PSScriptRoot) { $PSScriptRoot } else { Join-Path $DownloadsDir "victory-motor3" }
-$GameExe = Join-Path $DownloadsDir "GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe"
+$GameExe = if ($GameExe -and (Test-Path $GameExe)) { $GameExe } elseif ($env:VICTORY_GAME_EXE -and (Test-Path $env:VICTORY_GAME_EXE)) { $env:VICTORY_GAME_EXE } else { Join-Path $DownloadsDir "GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe" }
 $Exe = if ($ExePath -and (Test-Path $ExePath)) { $ExePath } else { Join-Path $RepoDir "target\release\victory.exe" }
 $FfxDir = Join-Path $DataDir "ffx-sdk-2.4"
 $CacheDir = Join-Path $DataDir "cache-klbf-lab39"

@@ -16,21 +16,27 @@
 
 ## Real-World Benchmarks (RX 6600 8 GB + Ryzen 5 4500)
 
-Tested on **Windows 11**, **AMD Radeon RX 6600 8 GB** (**Above 4G Decoding + SAM / ReBAR enabled**, `TiledResourcesTier = 4`, native RDNA 2 Wave64), **AMD Ryzen 5 4500 (6C/12T, 8 MB L3)**, and **16 GB DDR4** — **Series S + FSR 2.4 + FrameGen (720p)** mode, **0 crashes / 0 TDRs / 0 panics**:
+Tested on **Windows 11**, **AMD Radeon RX 6600 8 GB** (**Above 4G Decoding + SAM / ReBAR enabled**, `TiledResourcesTier = 4`, native RDNA 2 Wave64), **AMD Ryzen 5 4500 (6C/12T, 8 MB L3)**, and **16 GB DDR4** — **Series S (720p)**:
 
-| Version | Overall Median Frametime | Real FPS (Med) | Presented FPS w/ FrameGen | 2,000–4,000 draws | 8,000+ draws | Key Changes |
+| Version | Engine | Median Frametime | Real FPS (Med) | Worst 10% FPS | GPU Busy | Key Changes |
 |---|---|---|---|---|---|---|
-| **v1.2.0** | `282.8 ms` | `~3.5 FPS` | `~7.0 FPS` | — | — | CPU↔GPU Boost baseline (`BATCH_RANGE_FLUSH`, `WATCH_READ_FAST`, `GUARD_ABSENT_FAST`, `TILED_LOCK_BATCH`, `COPY_ON_GPU`, `CARD_SYNC_INLINE`) |
-| **v1.3.0** | `167.7 ms` | `6.0 FPS` | `12.3 FPS` | `150.8 ms` | — | `VICTORY_HEAP_RECORD_FAST=1` + `VICTORY_TEXTURE_ADAPTIVE=1` (`heap_textures` 24.8 → 5.4 ms) |
-| **v1.4.0** | `180.7 ms` | `5.5 FPS` | `11.8 FPS` | `150.3 ms` | — | 64-sharded `Notes` (`VICTORY_PORT_JOURNAL=1`) + `VICTORY_WATCH_UNLOCKED_ASK=1` + pipeline worker panic recovery |
-| **v1.5.0** | `152.9 ms` | `6.5 FPS` | `13.7 FPS` | `137.9 ms` | `459.3 ms` | `VICTORY_TABLE_MEMO=1` (81–84.5% hits on ~87k–145k table entries/frame) |
-| **v1.6.0** | **`125.2 ms`** (`p10 93.0`) | **`8.0 FPS`** (`p90 10.8`) | **`16.9 FPS`** | **`119.1 ms`** (`8.4 FPS`) | **`265.2 ms`** (`−42%`) | `LOOSE` `RwLock`, `VICTORY_PORT_CONSTANTS=1` (185 MB 32-bit heap in-place), `VICTORY_REFRESH_COALESCE=1`, `VICTORY_ROOT_REACH_MS=1000` |
+| **v1.2.0** | Motor 1 | `282.8 ms` | `~3.5 FPS` | — | — | CPU↔GPU Boost baseline (`BATCH_RANGE_FLUSH`, `WATCH_READ_FAST`, `GUARD_ABSENT_FAST`, `TILED_LOCK_BATCH`, `COPY_ON_GPU`) |
+| **v1.3.0** | Motor 1 | `167.7 ms` | `6.0 FPS` | — | — | `VICTORY_HEAP_RECORD_FAST=1` + `VICTORY_TEXTURE_ADAPTIVE=1` |
+| **v1.5.0** | Motor 1 | `152.9 ms` | `6.5 FPS` | — | — | `VICTORY_TABLE_MEMO=1` (81–84.5% hits on descriptor tables) |
+| **v1.6.0** | Motor 1 | `125.2 ms` | `8.0 FPS` | — | — | `LOOSE` `RwLock`, `VICTORY_PORT_CONSTANTS=1`, `VICTORY_REFRESH_COALESCE=1` |
+| **v2.4.0** | Motor 3 | `~111 ms` | `9.0 FPS` (13.4 peak) | — | — | 16 GB RAM & 6-core stability (`PROCESS_PRIO=0`, `HELPER_PRIORITY=0`), GDKX barriers, Whiplash Floor Shimmer Fix |
+| **v2.5.0** | Motor 3 | `~125 ms` | `8.0 FPS` (12.3 peak) | — | — | TRIDENT `GENERIC_READ` elision, `Rec` barrier coalesce, 32 MiB placement heaps, Fat-LTO |
+| **v2.7.0** | Motor 3 | `~148 ms` | `6.7 FPS` | `2.8 FPS` | `~34%` | Native **Renderer 6 (`VICTORY_UPSCALER=6`, `CS_TAA2_Resolve`)**, `texback.rs` memory-reuse guard (`cdb1b9ac`), `SKIP_WC_BACK=0`, `THIN=0` |
+| **v2.7.1** | **Motor 3** | **`126.2 ms`** | **`7.9 FPS`** (28 min run) | **`4.7 FPS`** (`+68%`) | **`59%`** (`+25 pts`) | White-screen fix (PC FSR fallback with Renderer 6), **`VICTORY_TEXTURE_LRU=1`**, dropped 30 s VRAM idle floor (**`0` VRAM texture refusals**, down from `17,000+`), per-backup scripts |
 
-### v1.6.0 Scene Density Breakdown (Open World)
-- **100 – 2,000 draws:** `86.8 ms` (**11.6 FPS real** / ~23 FPS FG)
-- **2,000 – 4,000 draws:** `119.1 ms` (**8.4 FPS real** / ~17 FPS FG)
-- **4,000 – 8,000 draws:** `187.1 ms` (**5.3 FPS real** / ~11 FPS FG)
-- **8,000+ draws:** `265.2 ms` (**3.8 FPS real** — `heap_buffers` cut from `200.7 ms` → `75.1 ms`, −63%)
+### Three Engines Included in the Launcher (`launcher/Program.cs`)
+1. **Motor 1 — KLBF Lab 39 (`victory-klbf-lab39`):** Stable unified-memory baseline with Tiled Pool, GPU detile, and 27,131 pre-compiled PSOs.
+2. **Motor 2 — BigCheese AMD (`victory-bigcheese-amd`):** Alternative AMD FSR3 / Ambient Air backend.
+3. **Motor 3 — Rodrion-VI Zero-Copy (`victory-motor3`, `v2.7.1`):** Zero-copy `MemoryFabric`, native **Renderer 6 (`CS_TAA2_Resolve`)**, VRAM LRU eviction, GDKX barrier sanitization, Whiplash Floor Shimmer Fix, and guarded ocean `texback` readback.
+
+### Launcher Quality of Life
+- **Direct Game Path Selector:** Set `game_scarlett_master.exe` directly inside the launcher UI (Row 4) — automatically saved to `launcher-config.ini`, synced to `victory.toml`, and passed via `-GameExe` without manual file editing.
+- **Per-version Backup Isolation:** Selecting any backup version in the dropdown runs with its own matching script and flags.
 
 ---
 

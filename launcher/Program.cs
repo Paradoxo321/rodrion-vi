@@ -767,6 +767,7 @@ namespace VictoryLauncher
         private bool _discordRpc = false;
         private bool _discordHideTitle = false;
         private string _discordAppId = "";
+        private string _gameExePath = Path.Combine(GameDir, "game_scarlett_master.exe");
         private bool _mouseCamera = false;
         private bool _mouseInvertY = false;
         private float _mouseSens = 1.0f;
@@ -780,7 +781,7 @@ namespace VictoryLauncher
         private Rectangle _eng1Rect, _eng2Rect, _eng3Rect;
         private Rectangle[] _presetRects = new Rectangle[0];
         private Rectangle _optCardRect;
-        private Rectangle _chkUnified, _chkBoost, _chkLite, _chkHud, _chkDiscord, _btnDiscordCfg, _chkClose, _chkFrameGen;
+        private Rectangle _chkUnified, _chkBoost, _chkLite, _chkHud, _chkDiscord, _btnDiscordCfg, _chkClose, _chkFrameGen, _btnGamePath;
         private Rectangle _btnControls, _btnShaders, _btnLogs, _btnPlay;
 
         [DllImport("kernel32.dll")]
@@ -1178,6 +1179,7 @@ namespace VictoryLauncher
                     }
                     else if (k == "mouse_buttons" && (v == "rmb_shoot" || v == "lmb_shoot" || v == "off")) _mouseButtons = v;
                     else if (k == "keymap") ApplyKeymapString(v);
+                    else if (k == "game_exe" && !string.IsNullOrEmpty(v)) _gameExePath = v;
                 }
             }
             catch { }
@@ -1215,7 +1217,8 @@ namespace VictoryLauncher
                     "mouse_invert_y=" + (_mouseInvertY ? "1" : "0"),
                     "mouse_sens=" + _mouseSens.ToString("0.00", CultureInfo.InvariantCulture),
                     "mouse_buttons=" + _mouseButtons,
-                    "keymap=" + SerializeCustomKeymap()
+                    "keymap=" + SerializeCustomKeymap(),
+                    "game_exe=" + _gameExePath
                 });
                 if (!string.IsNullOrEmpty(_discordAppId))
                     File.WriteAllText(DiscordIdPath, _discordAppId);
@@ -1281,6 +1284,7 @@ namespace VictoryLauncher
             _btnDiscordCfg = new Rectangle(col1X + colW - S(58), row3Y + S(1), S(56), S(22));
             _chkClose = new Rectangle(col2X, row3Y, colW, S(24));
             _chkFrameGen = new Rectangle(col1X, row4Y, colW, S(24));
+            _btnGamePath = new Rectangle(col2X, row4Y + S(1), colW, S(22));
 
             // Bottom action bar
             int btnY = optCardY + optCardH + S(14);
@@ -1462,10 +1466,6 @@ namespace VictoryLauncher
                     DrawMiniPill(g, _btnDiscordCfg, string.IsNullOrEmpty(_discordAppId) ? "Set ID" : "ID ✓", UiTheme.Blurple, !_verDropdownOpen && _hoverCtrl == 4, true, sfC);
                     DrawToggle(g, _chkClose, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 15, true);
                     DrawToggle(g, _chkFrameGen, _frameGen, L10n.T("FSR FrameGen (só 30+ FPS)", "FSR FrameGen (30+ FPS only)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 16, true);
-                    using (var fHint = new Font("Segoe UI", 7.4f))
-                        g.DrawString(
-                            L10n.T("OFF recomendado <30 FPS (menos VRAM/lag)", "OFF recommended <30 FPS (less VRAM/lag)"),
-                            fHint, bMut, _chkClose.X, _chkFrameGen.Y + S(5));
                 }
                 else
                 {
@@ -1479,6 +1479,16 @@ namespace VictoryLauncher
                             L10n.T("Dica: no BigCheese use F3 (FPS/VRAM) • F6 (Mouse Câmera) • F5 (Pé/Carro)", "Tip: in BigCheese press F3 (FPS/VRAM) • F6 (Mouse Cam) • F5 (Foot/Drive)"),
                             fHint, bMut, _chkDiscord.X, _chkDiscord.Y + S(4));
                 }
+
+                // Game executable path selector pill (Row 4 Col 2, all 3 engines)
+                bool gameOk = !string.IsNullOrEmpty(_gameExePath) && File.Exists(_gameExePath);
+                string folderName = "";
+                try { folderName = Path.GetFileName(Path.GetDirectoryName(_gameExePath) ?? ""); } catch { }
+                if (folderName.Length > 18) folderName = folderName.Substring(0, 16) + "..";
+                string gameBtnLbl = gameOk
+                    ? L10n.T("Jogo ✓ ", "Game ✓ ") + folderName
+                    : L10n.T("Definir Caminho do Jogo...", "Set Game Path...");
+                DrawMiniPill(g, _btnGamePath, gameBtnLbl, gameOk ? UiTheme.Green : UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 18, true, sfC);
 
                 // Section 4: Bottom Action Bar
                 DrawActionBtn(g, _btnControls, _mouseCamera ? L10n.T("Controles •", "Controls •") : L10n.T("Controles", "Controls"), false, !_verDropdownOpen && _hoverCtrl == 1, sfC);
@@ -1821,6 +1831,7 @@ namespace VictoryLauncher
             else if (_chkDiscord.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 14;
             else if (_chkClose.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 15;
             else if (_chkFrameGen.Contains(e.Location)) _hoverCtrl = 16;
+            else if (_btnGamePath.Contains(e.Location)) _hoverCtrl = 18;
 
             Cursor = (_hoverPreset >= 0 || _hoverCtrl >= 0) ? Cursors.Hand : Cursors.Default;
             if (op != _hoverPreset || oc != _hoverCtrl) Invalidate();
@@ -1940,6 +1951,7 @@ namespace VictoryLauncher
                 else if (_chkFrameGen.Contains(e.Location)) { _frameGen = !_frameGen; SaveConfig(); Invalidate(); }
             }
 
+            if (_btnGamePath.Contains(e.Location)) { OpenGamePathDialog(); return; }
             if (_btnControls.Contains(e.Location)) { OpenControlsDialog(); }
             else if (_btnShaders.Contains(e.Location))
             {
@@ -2011,6 +2023,52 @@ namespace VictoryLauncher
             }
         }
 
+        private void OpenGamePathDialog()
+        {
+            using (var ofd = new OpenFileDialog())
+            {
+                ofd.Title = L10n.T("Selecionar executável do jogo (game_scarlett_master.exe)", "Select game executable (game_scarlett_master.exe)");
+                ofd.Filter = "Xbox Executable (*.exe)|*.exe|All Files (*.*)|*.*";
+                ofd.CheckFileExists = true;
+                try
+                {
+                    string initDir = Path.GetDirectoryName(_gameExePath);
+                    if (!string.IsNullOrEmpty(initDir) && Directory.Exists(initDir)) ofd.InitialDirectory = initDir;
+                    else if (Directory.Exists(DownloadsDir)) ofd.InitialDirectory = DownloadsDir;
+                }
+                catch { }
+
+                if (ofd.ShowDialog(this) == DialogResult.OK && File.Exists(ofd.FileName))
+                {
+                    _gameExePath = ofd.FileName;
+                    SaveConfig();
+                    try
+                    {
+                        string gameFolder = Path.GetDirectoryName(_gameExePath);
+                        string toml = Path.Combine(Motor3Dir, "victory.toml");
+                        if (!string.IsNullOrEmpty(gameFolder) && File.Exists(toml))
+                        {
+                            string[] lines = File.ReadAllLines(toml);
+                            bool updated = false;
+                            for (int i = 0; i < lines.Length; i++)
+                            {
+                                if (lines[i].TrimStart().StartsWith("game_dir", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    lines[i] = "game_dir = '" + gameFolder + "'";
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (updated) File.WriteAllLines(toml, lines);
+                        }
+                    }
+                    catch { }
+                    _status = L10n.T("Caminho do jogo salvo!", "Game path saved!");
+                    Invalidate();
+                }
+            }
+        }
+
         private void LaunchSelected()
         {
             var builds = ActiveBuilds;
@@ -2040,6 +2098,8 @@ namespace VictoryLauncher
             if (_engine == 1 || _engine == 3)
             {
                 parts.Add("-ExePath \"" + build.ExePath + "\"");
+                if (!string.IsNullOrEmpty(_gameExePath) && File.Exists(_gameExePath))
+                    parts.Add("-GameExe \"" + _gameExePath + "\"");
                 if (_frameGen && (string.IsNullOrEmpty(preset.Args) || (preset.Args.IndexOf("-SimpleUpscale", StringComparison.OrdinalIgnoreCase) < 0 && preset.Args.IndexOf("-Safe", StringComparison.OrdinalIgnoreCase) < 0)))
                     parts.Add("-FrameGen");
                 if (!_enableHud) parts.Add("-NoHud");
