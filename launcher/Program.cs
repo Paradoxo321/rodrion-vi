@@ -856,8 +856,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
                 _m3Builds.Add(new BuildEntry
                 {
-                    Name = "Rodrion-VI (v2.6.0)",
-                    Meta = "ThinLists+AsyncSubmit + BindFilter + Pause/Hair/TexFix (RX7600/shadPS4) • " + dt,
+                    Name = "Rodrion-VI (v2.7.0)",
+                    Meta = "Renderer 6 TAA + Hair/VisualFix + TexBackGuard (6700XT/Sh1tGPU) • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor3Ps1,
                     ExePath = liveM3,
@@ -1379,7 +1379,7 @@ namespace VictoryLauncher
                 DrawEngineCard(
                     g, _eng3Rect,
                     "RODRION-VI",
-                    "v2.3 • Estável",
+                    "v2.7 • Estável",
                     L10n.T("NOVO", "NEW"), UiTheme.Green, _engine == 3, _hoverCtrl == 17, fItem, fMicro, fMicro, sfC);
 
                 // Section 1: Clickable Version Dropdown Bar

@@ -19,7 +19,9 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -65,6 +67,11 @@ pub(crate) struct Back {
     /// The texture's title memory and its layout's bytes.
     at: usize,
     size: usize,
+    /// Snapshot of `[at, at + size)` taken when the readback was recorded.
+    /// Before landing, we check that title memory is still either `before` or
+    /// our own previous landing — preventing stale readbacks from clobbering
+    /// reallocated title heap records (e.g. `0xc0000005 at title+0x4e9b54a`).
+    before: Vec<u8>,
 }
 
 impl Back {
@@ -73,11 +80,53 @@ impl Back {
     }
 }
 
+/// Maximum number of landed texture addresses remembered for the untouched check.
+const LANDED_CAP: usize = 256;
+
+/// Last bytes we landed at each title address, so repeated ocean readbacks to
+/// the same address recognize our own previous writes.
+static LANDED: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
+
+/// Readbacks skipped because the title modified or reused the target memory
+/// between recording and landing.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` if every 8-byte word (and trailing bytes) of `current` still
+/// matches either `before` (title memory when recorded) or `ours` (our own
+/// previous landing at the same address). If the title reallocated that memory
+/// and wrote anything else, returns `false` so we never overwrite live title data.
+fn untouched(current: &[u8], before: &[u8], ours: Option<&[u8]>) -> bool {
+    if current.len() != before.len() {
+        return false;
+    }
+    let ours = ours.filter(|o| o.len() == current.len());
+    let mut i = 0usize;
+    let n = current.len();
+    while i + 8 <= n {
+        let cur = &current[i..i + 8];
+        if cur != &before[i..i + 8] && ours.is_none_or(|o| cur != &o[i..i + 8]) {
+            return false;
+        }
+        i += 8;
+    }
+    while i < n {
+        if current[i] != before[i] && ours.is_none_or(|o| current[i] != o[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Records into `list` the copy of `texture` (title resource `resource`'s
 /// host copy, in the copy-source state) into a read-back buffer.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, resource: This, texture: &ID3D12Resource) -> Option<Back> {
     let host = crate::host::host()?;
     let (layout, at, size) = crate::resource::title_texture(resource)?;
+    let mut before = vec![0u8; size];
+    if !crate::host::read_into(at as *const u8, &mut before) {
+        return None;
+    }
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
     let mips = u32::from(desc.MipLevels.max(1));
@@ -116,21 +165,48 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, resource: This, texture: 
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    if COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+    if COPIED.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::info!(width = desc.Width, height = desc.Height, format = desc.Format.0, swizzle = layout.desc.swizzle.0, at = format_args!("{at:#x}"), "a texture shaders wrote is copied back into title memory, the first (VICTORY_TEXTURE_BACK)");
     }
-    Some(Back { buffer, capacity, footprints, rows, mips, layout, at, size })
+    Some(Back { buffer, capacity, footprints, rows, mips, layout, at, size, before })
 }
 
 /// Textures copied back since the start.
-pub(crate) static COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static COPIED: AtomicU64 = AtomicU64::new(0);
 
 /// Once the list that recorded `back` has run: its texels, tiled into the
 /// title's layout, into the texture's title memory.
 pub(crate) fn land(back: &Back) {
     let mut tiled = vec![0u8; back.size];
-    // Bytes of title memory the subresources do not cover stay as they are.
-    crate::host::copy_mapped(tiled.as_mut_ptr(), back.at as *const u8, back.size, false);
+    // Read current title memory safely; if unmapped/freed since record, skip!
+    if !crate::host::read_into(back.at as *const u8, &mut tiled) {
+        let skipped = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped.is_power_of_two() {
+            tracing::warn!(
+                at = format_args!("{:#x}", back.at),
+                size = back.size,
+                skipped,
+                "texback: skipped landing because title memory is no longer readable"
+            );
+        }
+        return;
+    }
+    {
+        let guard = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = guard.as_ref().and_then(|m| m.get(&back.at)).map(Vec::as_slice);
+        if !untouched(&tiled, &back.before, ours) {
+            let skipped = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if skipped.is_power_of_two() {
+                tracing::warn!(
+                    at = format_args!("{:#x}", back.at),
+                    size = back.size,
+                    skipped,
+                    "texback: skipped landing because title modified/reused memory since record"
+                );
+            }
+            return;
+        }
+    }
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -156,4 +232,36 @@ pub(crate) fn land(back: &Back) {
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
     crate::host::copy_mapped(back.at as *mut u8, tiled.as_ptr(), back.size, true);
+    let mut guard = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= LANDED_CAP && !map.contains_key(&back.at) {
+        map.clear();
+    }
+    map.insert(back.at, tiled);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untouched_accepts_before_or_ours_and_rejects_title_reuse() {
+        let before = vec![0u8; 32];
+        let mut ours = vec![0u8; 32];
+        ours[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+
+        // Unchanged from before -> ok
+        assert!(untouched(&before, &before, None));
+        // Matches our previous landing -> ok
+        assert!(untouched(&ours, &before, Some(&ours)));
+        // Mix of before + ours words -> ok
+        let mut mix = before.clone();
+        mix[8..16].copy_from_slice(&ours[8..16]);
+        assert!(untouched(&mix, &before, Some(&ours)));
+
+        // Title reallocated and wrote a pointer/fence record -> REJECT!
+        let mut reused = before.clone();
+        reused[16..24].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        assert!(!untouched(&reused, &before, Some(&ours)));
+    }
 }

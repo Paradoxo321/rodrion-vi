@@ -38,6 +38,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod upscaler;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
