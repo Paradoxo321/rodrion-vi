@@ -856,8 +856,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
                 _m3Builds.Add(new BuildEntry
                 {
-                    Name = "Rodrion-VI (v2.4.0)",
-                    Meta = "Estabilidade 16GB + GDKX Barriers/XMem + FloorFix + 4Wide • " + dt,
+                    Name = "Rodrion-VI (v2.5.0)",
+                    Meta = "VisualFix + TRIDENT Barriers/32MB Heaps/FatLTO + FloorFix + 16GB • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor3Ps1,
                     ExePath = liveM3,

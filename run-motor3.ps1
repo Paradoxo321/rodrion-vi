@@ -259,12 +259,12 @@ if ($CpuGpuBoost -and -not $Safe) {
     $env:VICTORY_REFRESH_COALESCE        = "1"
     $env:VICTORY_ROOT_REACH_MS           = "1000"
     if ($HighGraphics) {
-        $env:VICTORY_TEXTURE_ADAPTIVE_STEADY_MS = "14"
-        $env:VICTORY_TEXTURE_ADAPTIVE_LOAD_MS   = "28"
+        $env:VICTORY_TEXTURE_ADAPTIVE_STEADY_MS = "10"
+        $env:VICTORY_TEXTURE_ADAPTIVE_LOAD_MS   = "20"
         $env:VICTORY_TEXTURE_ADAPTIVE_THRESHOLD = "400"
     } else {
-        $env:VICTORY_TEXTURE_ADAPTIVE_STEADY_MS = "12"
-        $env:VICTORY_TEXTURE_ADAPTIVE_LOAD_MS   = "22"
+        $env:VICTORY_TEXTURE_ADAPTIVE_STEADY_MS = "6"
+        $env:VICTORY_TEXTURE_ADAPTIVE_LOAD_MS   = "14"
         $env:VICTORY_TEXTURE_ADAPTIVE_THRESHOLD = "600"
     }
     $env:VICTORY_COPY_ON_GPU_SUBMIT         = "0"
@@ -379,7 +379,7 @@ $ModeDesc = if ($SeriesX) {
 } else {
     "Series S + AMD FSR 2.4 ($ResTag)"
 }
-Write-Host "Iniciando GTA VI RODRION-VI v2.4.0 ZERO-COPY [$ModeDesc | 16GB-Tune | GDKX-Barriers+XMem | FloorFix | 4Wide]" -ForegroundColor Cyan
+Write-Host "Iniciando GTA VI RODRION-VI v2.5.0 ZERO-COPY [$ModeDesc | VisualFix | TRIDENT-Barriers+32MBHeaps+FatLTO | FloorFix]" -ForegroundColor Cyan
 Write-Host "Cache: $CacheStatus | Log: $LogFile" -ForegroundColor Green
 $ErrorActionPreference = "Continue"
 try {

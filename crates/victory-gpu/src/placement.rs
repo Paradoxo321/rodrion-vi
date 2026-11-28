@@ -19,8 +19,10 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Bytes of one heap.
-const HEAP: u64 = 64 << 20;
+/// Bytes of one heap (32 MiB — ported from ECHOZwei/TRIDENT 859ee5e8:
+/// halves stranded VRAM fragmentation on 8 GB cards vs 64 MiB and lets
+/// large >8 MiB textures free 100% of their VRAM immediately on eviction).
+const HEAP: u64 = 32 << 20;
 /// Empty heaps kept for the next textures.
 const SPARE: usize = 2;
 /// Placement alignment of textures that are not render targets.

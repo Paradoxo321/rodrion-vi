@@ -6931,6 +6931,19 @@ impl HostList {
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
+                // Port from ECHOZwei/TRIDENT (013fe25a): D3D12_RESOURCE_STATE_GENERIC_READ
+                // covers all read-only states (COPY_SOURCE, PIXEL/NON_PIXEL_SHADER_RESOURCE,
+                // CBV/VB/IB, INDIRECT_ARGUMENT). If already in a pure read state that is a
+                // superset of `wanted`, keep `cur` and elide the redundant barrier completely.
+                const GENERIC_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
+                let cur = o.get().1;
+                if cur != 0
+                    && (cur & !GENERIC_READ) == 0
+                    && wanted != 0
+                    && (wanted & !cur) == 0
+                {
+                    return None;
+                }
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();

@@ -467,9 +467,11 @@ pub(crate) fn sync_heaps() {
         };
         let wide_min = sync_wide_min(skip_tabled_pages, desc_sync_fused());
         let total_scan_bytes: usize = parts.iter().map(|&(a, b, _)| b.saturating_sub(a)).sum();
+        // Rodrion-VI v2.5.0: avoid waking the wide worker pool 14+ times/frame for
+        // small per-submission in-place scans (< 64 KiB); run those inline on hot L1.
         let use_wide = wide_sync()
             && parts.len() >= wide_min
-            && (!in_place_on || total_scan_bytes >= (16 << 10));
+            && (!in_place_on || (total_scan_bytes >= (64 << 10) && parts.len() >= 12));
         let dirty_batch: Vec<(u32, u64)> = if use_wide {
             wide_calls += 1;
             // Reuse persistent `wide_run` thread pool instead of spawning fresh
@@ -671,9 +673,9 @@ impl Drop for Heap {
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// depth, and Scarlett `SAMPLER_UNBOUNDED` kind 4 = 16 bytes — GDKX Section 2.1).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    [32, 16, 128, 128, 16].get(kind as usize).copied()
 }
 
 /// Device method.

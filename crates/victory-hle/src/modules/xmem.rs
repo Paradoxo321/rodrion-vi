@@ -143,17 +143,15 @@ pub extern "system" fn XMemVirtualAlloc(
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
         //
-        // Rodrion-VI v2.4.0 (GDKX Section 4): never attach MEM_WRITE_WATCH to
-        // CPU-only (XMEM_CPU without XMEM_GPU), PAGE_GRAPHICS_NOACCESS (0x0800),
-        // or PAGE_READONLY reservations. Cuts Windows kernel page-table commit
-        // and GetWriteWatch overhead on 16 GB RAM hosts.
+        // Rodrion-VI v2.5.0 (GDKX Section 4): skip MEM_WRITE_WATCH ONLY on
+        // strictly CPU-only allocations (XMEM_CPU without XMEM_GPU). Keep
+        // MEM_WRITE_WATCH on PAGE_GRAPHICS_NOACCESS / PAGE_READONLY because
+        // Windows cannot add MEM_WRITE_WATCH later after VirtualProtect opens
+        // a reserved pool for GPU texture/buffer writes.
         const XMEM_CPU_GPU_MASK: u64 = 0x3;
         const XMEM_CPU_ONLY: u64 = 0x1;
-        const PAGE_GRAPHICS_NOACCESS: u32 = 0x0800;
-        let gpu_inaccessible = (flags & XMEM_CPU_GPU_MASK) == XMEM_CPU_ONLY
-            || (orig_protect & PAGE_GRAPHICS_NOACCESS) != 0
-            || (orig_protect & 0xff) == PAGE_READONLY;
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !gpu_inaccessible {
+        let cpu_only = (flags & XMEM_CPU_GPU_MASK) == XMEM_CPU_ONLY;
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !cpu_only {
             kind |= MEM_WRITE_WATCH;
         }
     }
