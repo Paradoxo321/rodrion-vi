@@ -112,7 +112,7 @@ fn last_holder(resource: &ID3D12Resource) -> bool {
 
 impl Heaps {
     /// Frees the pending ranges nothing else holds now, and releases empty
-    /// heaps past [`SPARE`].
+    /// heaps past [`spare_limit`].
     fn reap(&mut self) {
         let mut i = 0;
         while i < self.pending.len() {

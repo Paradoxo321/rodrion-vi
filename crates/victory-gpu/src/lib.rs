@@ -18,6 +18,7 @@
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
 mod alloc_retry;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]

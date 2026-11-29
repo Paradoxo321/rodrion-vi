@@ -236,6 +236,7 @@ fn sweep() {
     crate::shadow::trim_snapshot_pool();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    crate::shadow::trim_exact_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
     crate::placement::reap_idle();

@@ -1512,6 +1512,12 @@ mod snapshot_budget_tests {
         assert_eq!(super::snapshot_keep_count(caps.iter().copied(), 8, 600, true), 3);
         assert_eq!(super::snapshot_keep_count(caps.iter().copied(), 2, 600, true), 2);
     }
+
+    #[test]
+    fn exact_idle_trim_runs_without_recursing() {
+        super::trim_exact_idle_for(false);
+        super::trim_exact_idle_for(true);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -2914,9 +2920,16 @@ fn window_idle_ms() -> Option<u64> {
 /// (Memory Light, from vix0e0e/VIctory-LITE) `VICTORY_EXACT_TRIM=1`: single-view
 /// exact shadows idle for 45 s (10 s under tight RAM) are retired instead of waiting
 /// forever for the 256-entry LRU eviction.
-fn trim_exact_idle() {
+pub(crate) fn trim_exact_idle() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_TRIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    trim_exact_idle_for(true);
+}
+
+fn trim_exact_idle_for(enabled: bool) {
+    if !enabled {
         return;
     }
     let idle_ms = if crate::residency::tight_ram() || crate::residency::pressured() { 10_000 } else { 45_000 };
@@ -2934,10 +2947,12 @@ fn trim_exact_idle() {
             .collect();
         keys.into_iter().filter_map(|key| map.remove(&key).map(|(shadow, _)| shadow)).collect()
     };
+    if !gone.is_empty() {
+        bump_epoch();
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
-    trim_exact_idle();
 }
 
 pub(crate) fn let_go_idle() {
@@ -2978,7 +2993,6 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
-    trim_exact_idle();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the

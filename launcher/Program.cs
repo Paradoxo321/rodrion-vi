@@ -832,6 +832,13 @@ namespace VictoryLauncher
             DiscoverBuilds();
             InitPresets();
             LoadConfig();
+            try
+            {
+                string localExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "game_scarlett_master.exe");
+                if (File.Exists(localExe) && (string.IsNullOrEmpty(_gameExePath) || !File.Exists(_gameExePath)))
+                    _gameExePath = localExe;
+            }
+            catch { }
             ReloadGameArt();
 
             // Clamp selections safely
@@ -1276,7 +1283,7 @@ namespace VictoryLauncher
                 Directory.CreateDirectory(DataDir);
                 string buildName = (_selectedBuildM1 >= 0 && _selectedBuildM1 < _m1Builds.Count) ? _m1Builds[_selectedBuildM1].Name : "Atual (v2.6.0)";
                 string buildNameM2 = (_selectedBuildM2 >= 0 && _selectedBuildM2 < _m2Builds.Count) ? _m2Builds[_selectedBuildM2].Name : "BigCheese-AMD v2.0";
-                string buildNameM3 = (_selectedBuildM3 >= 0 && _selectedBuildM3 < _m3Builds.Count) ? _m3Builds[_selectedBuildM3].Name : "Atual (v1.0.0)";
+                string buildNameM3 = (_selectedBuildM3 >= 0 && _selectedBuildM3 < _m3Builds.Count) ? _m3Builds[_selectedBuildM3].Name : "Rodrion-VI (v2.7.2)";
                 File.WriteAllLines(ConfigPath, new[]
                 {
                     "lang=" + (L10n.IsEn ? "en" : "pt"),
@@ -1510,7 +1517,7 @@ namespace VictoryLauncher
                 // Hero Left: GTA VI Brand, Engine Badge, Game Path, Hardware Badges, Big CTA Button
                 g.DrawString("GRAND THEFT AUTO", fHero, bTxt, pad, S(54));
                 float gtaW = g.MeasureString("GRAND THEFT AUTO", fHero).Width;
-                using (var bViGrad = new LinearGradientBrush(new Rectangle(pad + (int)gtaW, S(54), S(48), S(38)), UiTheme.Pink, UiTheme.Cyan, 45f))
+                using (var bViGrad = new LinearGradientBrush(new Rectangle(pad + (int)gtaW, S(54), Math.Max(1, S(48)), Math.Max(1, S(38))), UiTheme.Pink, UiTheme.Cyan, 45f))
                     g.DrawString("VI", fHero, bViGrad, pad + gtaW - S(4), S(54));
 
                 var builds = ActiveBuilds;
@@ -1574,7 +1581,7 @@ namespace VictoryLauncher
                 DrawEngineCard(
                     g, _eng1Rect,
                     L10n.T("MOTOR 1 · KLBF", "ENGINE 1 · KLBF"),
-                    "Lab 39 v2.6.0 • Estável",
+                    L10n.T("Lab 39 v2.6.0 • Estável", "Lab 39 v2.6.0 • Stable"),
                     "", UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng2Rect,
@@ -1583,7 +1590,7 @@ namespace VictoryLauncher
                     "", UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng3Rect,
-                    "MOTOR 3 · RODRION-VI",
+                    L10n.T("MOTOR 3 · RODRION-VI", "ENGINE 3 · RODRION-VI"),
                     "v2.7.2 • Renderer 6 + MemStack",
                     L10n.T("NOVO", "NEW"), UiTheme.Green, _engine == 3, _hoverCtrl == 17, fItem, fMicro, fMicro, sfC);
 
@@ -2259,21 +2266,25 @@ namespace VictoryLauncher
                     try
                     {
                         string gameFolder = Path.GetDirectoryName(_gameExePath);
-                        string toml = Path.Combine(Motor3Dir, "victory.toml");
-                        if (!string.IsNullOrEmpty(gameFolder) && File.Exists(toml))
+                        if (!string.IsNullOrEmpty(gameFolder))
                         {
-                            string[] lines = File.ReadAllLines(toml);
-                            bool updated = false;
-                            for (int i = 0; i < lines.Length; i++)
+                            foreach (string dir in new[] { Motor3Dir, RepoDir, BigCheeseDir })
                             {
-                                if (lines[i].TrimStart().StartsWith("game_dir", StringComparison.OrdinalIgnoreCase))
+                                string toml = Path.Combine(dir, "victory.toml");
+                                if (!File.Exists(toml)) continue;
+                                string[] lines = File.ReadAllLines(toml);
+                                bool updated = false;
+                                for (int i = 0; i < lines.Length; i++)
                                 {
-                                    lines[i] = "game_dir = '" + gameFolder + "'";
-                                    updated = true;
-                                    break;
+                                    if (lines[i].TrimStart().StartsWith("game_dir", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        lines[i] = "game_dir = '" + gameFolder + "'";
+                                        updated = true;
+                                        break;
+                                    }
                                 }
+                                if (updated) File.WriteAllLines(toml, lines);
                             }
-                            if (updated) File.WriteAllLines(toml, lines);
                         }
                     }
                     catch { }
@@ -2281,6 +2292,19 @@ namespace VictoryLauncher
                     Invalidate();
                 }
             }
+        }
+
+        private static bool ScriptSupportsParam(string scriptPath, string paramName)
+        {
+            try
+            {
+                if (!File.Exists(scriptPath)) return false;
+                string head = File.ReadAllText(scriptPath);
+                int end = head.IndexOf(')');
+                if (end > 0) head = head.Substring(0, end);
+                return head.IndexOf("$" + paramName, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
         }
 
         private void LaunchSelected()
@@ -2312,7 +2336,7 @@ namespace VictoryLauncher
             if (_engine == 1 || _engine == 3)
             {
                 parts.Add("-ExePath \"" + build.ExePath + "\"");
-                if (!string.IsNullOrEmpty(_gameExePath) && File.Exists(_gameExePath))
+                if (!string.IsNullOrEmpty(_gameExePath) && File.Exists(_gameExePath) && ScriptSupportsParam(script, "GameExe"))
                     parts.Add("-GameExe \"" + _gameExePath + "\"");
                 if (_frameGen && (string.IsNullOrEmpty(preset.Args) || (preset.Args.IndexOf("-SimpleUpscale", StringComparison.OrdinalIgnoreCase) < 0 && preset.Args.IndexOf("-Safe", StringComparison.OrdinalIgnoreCase) < 0)))
                     parts.Add("-FrameGen");
