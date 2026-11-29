@@ -420,6 +420,15 @@ pub(crate) fn trim() {
         return;
     }
     let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    static QUIET: OnceLock<Option<u64>> = OnceLock::new();
+    let quiet_ms = QUIET
+        .get_or_init(|| {
+            std::env::var("VICTORY_LIBRARY_IDLE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|ms| ms.clamp(2_000, 300_000))
+        })
+        .map_or(quiet_ms, |limit| quiet_ms.min(limit));
     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
         || TRIMMED.swap(true, Ordering::Relaxed)
     {

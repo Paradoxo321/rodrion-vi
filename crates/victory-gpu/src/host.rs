@@ -225,13 +225,15 @@ fn sweep() {
         return;
     }
     crate::residency::refresh();
-    if crate::residency::tight_ram() || crate::residency::pressured() {
+    let refused = crate::residency::take_allocation_refused();
+    if refused || crate::residency::tight_ram() || crate::residency::pressured() {
         crate::texture::trim_spare_staging();
         crate::list::trim_idle_under_pressure();
     }
-    if crate::residency::trim_needed() || crate::residency::tight_ram() {
+    if refused || crate::residency::trim_needed() || crate::residency::tight_ram() {
         crate::shadow::evict_unused();
     }
+    crate::shadow::trim_snapshot_pool();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -1805,6 +1807,24 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
+/// (Memory Light) Optional cap `VICTORY_SCRATCH_SPARE_MB` (<= 1024); capped at
+/// [`SPARE_MOST`] under memory pressure.
+fn scratch_spare_limit() -> u64 {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.min(1024) << 20)
+    });
+    match asked {
+        Some(limit) if crate::residency::pressured() || crate::residency::tight_ram() => limit.min(SPARE_MOST),
+        Some(limit) => limit,
+        None if crate::residency::tight_ram() => SPARE_MOST / 2,
+        None => SPARE_MOST,
+    }
+}
+
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
 /// is reset or dropped, for the next list. Before, a list kept every chunk
@@ -1954,7 +1974,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, SPARE_MOST)
+                spare.give(chunk, size, scratch_spare_limit())
             } else {
                 Some(chunk)
             };

@@ -27,6 +27,7 @@ pub(crate) fn on() -> bool {
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static TRIM_NEEDED: AtomicBool = AtomicBool::new(false);
 static TIGHT_RAM: AtomicBool = AtomicBool::new(false);
+static ALLOC_REFUSED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -40,6 +41,18 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Records a system RAM allocation failure (called from `alloc_retry` without
+/// allocating or locking), pausing speculative uploads for 500 ms and waking sweep.
+pub(crate) fn allocation_refused() {
+    ALLOC_REFUSED.store(true, Ordering::Release);
+    RETRY_UPLOAD_AT.fetch_max(crate::host::now_ms().saturating_add(500), Ordering::Relaxed);
+}
+
+/// Returns and clears whether a system allocation was recently refused.
+pub(crate) fn take_allocation_refused() -> bool {
+    ALLOC_REFUSED.swap(false, Ordering::AcqRel)
+}
 
 /// Records an `E_OUTOFMEMORY` allocation failure, pausing speculative texture
 /// uploads for 500 ms so the system can reclaim memory instead of thrashing.

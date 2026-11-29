@@ -3572,7 +3572,7 @@ impl State {
         readable_cached(list, u.kind, &view, Some(&mut self.table_shadow_cache));
         // Up to date by this draw: not the texture pass's to make.
         if crate::descriptor::host::is_texture_view(&view) {
-            host.texture_slot_tabled(index, true);
+            host.texture_slot_tabled_reread(index, true);
         }
         Some(view)
     }

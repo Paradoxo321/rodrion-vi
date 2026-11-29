@@ -680,14 +680,44 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// the file and the destination. With `VICTORY_DSTORAGE_RAM_ACCOUNTING=1`,
+/// counts two-stage (zlib+BCPack) intermediate & paged scatter buffers too.
 fn staging_bytes(request: &Request) -> u64 {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let full = *FULL.get_or_init(|| {
+        std::env::var_os("VICTORY_DSTORAGE_RAM_ACCOUNTING").is_some_and(|v| v == "1")
+    });
+    staging_bytes_for(request, full)
+}
+
+fn staging_bytes_for(request: &Request, full: bool) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let source = if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
+    };
+    if !full {
+        return source;
+    }
+    let intermediate = if request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else {
+        0
+    };
+    let scatter = if request.options & PAGE_DESTINATION != 0 {
+        u64::from(if request.options & (ZLIB | BCPACK) == 0 {
+            request.source_size
+        } else {
+            request.destination_size
+        })
+    } else {
+        0
+    };
+    if request.options & (ZLIB | BCPACK) != 0 {
+        (source + intermediate).max((if intermediate != 0 { intermediate } else { source }) + scatter)
+    } else {
+        scatter
     }
 }
 
@@ -1943,5 +1973,28 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn ram_accounting_counts_intermediate_and_scatter() {
+        let mut two = Request {
+            source: std::ptr::null(),
+            destination: std::ptr::null_mut(),
+            intermediate_size: 200,
+            source_size: 100,
+            destination_size: 300,
+            options: ZLIB | BCPACK,
+            page_offset: 0,
+            offset: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(staging_bytes_for(&two, false), 100);
+        assert_eq!(staging_bytes_for(&two, true), 300);
+        two.options = ZLIB | PAGE_DESTINATION;
+        assert_eq!(staging_bytes_for(&two, true), 400);
+        two.options = 0;
+        two.source_size = 50;
+        assert_eq!(staging_bytes_for(&two, true), 0);
     }
 }

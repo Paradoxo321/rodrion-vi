@@ -768,6 +768,9 @@ namespace VictoryLauncher
         private bool _discordHideTitle = false;
         private string _discordAppId = "";
         private string _gameExePath = Path.Combine(GameDir, "game_scarlett_master.exe");
+        private Image _splashArt = null;
+        private Image _coverArt = null;
+        private Icon _appIcon = null;
         private bool _mouseCamera = false;
         private bool _mouseInvertY = false;
         private float _mouseSens = 1.0f;
@@ -780,7 +783,7 @@ namespace VictoryLauncher
         private Rectangle _langPtRect, _langEnRect;
         private Rectangle _eng1Rect, _eng2Rect, _eng3Rect;
         private Rectangle[] _presetRects = new Rectangle[0];
-        private Rectangle _optCardRect;
+        private Rectangle _optCardRect, _gameCardRect, _coverRect;
         private Rectangle _chkUnified, _chkBoost, _chkLite, _chkHud, _chkDiscord, _btnDiscordCfg, _chkClose, _chkFrameGen, _btnGamePath;
         private Rectangle _btnControls, _btnShaders, _btnLogs, _btnPlay;
 
@@ -790,6 +793,8 @@ namespace VictoryLauncher
         private static extern bool EmptyWorkingSet(IntPtr hProcess);
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool DestroyIcon(IntPtr handle);
 
         private int S(int v) { return (int)Math.Round(v * _scale); }
 
@@ -808,7 +813,7 @@ namespace VictoryLauncher
 
         public LauncherForm()
         {
-            Text = "GTA VI — VIctory Studio Launcher";
+            Text = "Grand Theft Auto VI — Rodrion Studio Launcher";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -827,6 +832,7 @@ namespace VictoryLauncher
             DiscoverBuilds();
             InitPresets();
             LoadConfig();
+            ReloadGameArt();
 
             // Clamp selections safely
             if (_selectedBuildM1 < 0 || _selectedBuildM1 >= _m1Builds.Count) _selectedBuildM1 = 0;
@@ -836,7 +842,7 @@ namespace VictoryLauncher
             if (_selectedPresetM2 < 0 || _selectedPresetM2 >= _m2Presets.Count) _selectedPresetM2 = 0;
             if (_selectedPresetM3 < 0 || _selectedPresetM3 >= _m1Presets.Count) _selectedPresetM3 = 0;
 
-            ClientSize = new Size(S(604), S(679));
+            ClientSize = new Size(S(900), S(680));
             ComputeLayout();
 
             MouseMove += OnMouseMoveCanvas;
@@ -845,7 +851,85 @@ namespace VictoryLauncher
             MouseDoubleClick += OnMouseDoubleClickCanvas;
             MouseWheel += OnMouseWheelCanvas;
             KeyDown += OnKeyDownCanvas;
+            FormClosed += (s, e) => DisposeArt();
             Shown += (s, e) => { UiTheme.ApplyDarkFrame(Handle); TrimMemory(); };
+        }
+
+        private void DisposeArt()
+        {
+            if (_splashArt != null) { _splashArt.Dispose(); _splashArt = null; }
+            if (_coverArt != null) { _coverArt.Dispose(); _coverArt = null; }
+            if (_appIcon != null) { _appIcon.Dispose(); _appIcon = null; }
+        }
+
+        private string ResolveGameFolder()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(_gameExePath))
+                {
+                    string dir = File.Exists(_gameExePath) ? Path.GetDirectoryName(_gameExePath) : (Directory.Exists(_gameExePath) ? _gameExePath : Path.GetDirectoryName(_gameExePath));
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) return dir;
+                }
+            }
+            catch { }
+            return Directory.Exists(GameDir) ? GameDir : "";
+        }
+
+        private static Image LoadScaledImage(string path, int maxW, int maxH)
+        {
+            if (!File.Exists(path)) return null;
+            using (var src = Image.FromFile(path))
+            {
+                float ratio = Math.Min((float)maxW / src.Width, (float)maxH / src.Height);
+                int w = ratio < 1f ? Math.Max(1, (int)(src.Width * ratio)) : src.Width;
+                int h = ratio < 1f ? Math.Max(1, (int)(src.Height * ratio)) : src.Height;
+                var bmp = new Bitmap(w, h);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.DrawImage(src, 0, 0, w, h);
+                }
+                return bmp;
+            }
+        }
+
+        private void ReloadGameArt()
+        {
+            if (_splashArt != null) { _splashArt.Dispose(); _splashArt = null; }
+            if (_coverArt != null) { _coverArt.Dispose(); _coverArt = null; }
+            string dir = ResolveGameFolder();
+            if (string.IsNullOrEmpty(dir)) return;
+            try
+            {
+                string splash = Path.Combine(dir, "xbs_splash.png");
+                if (File.Exists(splash)) _splashArt = LoadScaledImage(splash, 1024, 576);
+                string cover = Path.Combine(dir, "xbs_logo_480.png");
+                if (!File.Exists(cover)) cover = Path.Combine(dir, "xbs_logo_150.png");
+                if (File.Exists(cover)) _coverArt = LoadScaledImage(cover, 360, 360);
+                string iconPng = Path.Combine(dir, "xbs_logo_150.png");
+                if (!File.Exists(iconPng)) iconPng = cover;
+                if (File.Exists(iconPng))
+                {
+                    using (var bmp = (Bitmap)LoadScaledImage(iconPng, 64, 64))
+                    {
+                        IntPtr hIco = bmp.GetHicon();
+                        try
+                        {
+                            using (Icon tmp = Icon.FromHandle(hIco))
+                            {
+                                Icon cloned = (Icon)tmp.Clone();
+                                if (_appIcon != null) _appIcon.Dispose();
+                                _appIcon = cloned;
+                                Icon = _appIcon;
+                            }
+                        }
+                        finally { DestroyIcon(hIco); }
+                    }
+                }
+            }
+            catch { }
         }
 
         private void DiscoverBuilds()
@@ -857,8 +941,8 @@ namespace VictoryLauncher
                 string dt = File.GetLastWriteTime(liveM3).ToString("dd/MM HH:mm");
                 _m3Builds.Add(new BuildEntry
                 {
-                    Name = "Rodrion-VI (v2.7.1)",
-                    Meta = "Renderer 6 TAA + WhiteScreenFix + VRAM LRU + TexBackGuard • " + dt,
+                    Name = "Rodrion-VI (v2.7.2)",
+                    Meta = "Renderer 6 TAA + MemoryLight+Retry + VRAM LRU + TabledReread • " + dt,
                     Badge = "LIVE",
                     ScriptPath = Motor3Ps1,
                     ExePath = liveM3,
@@ -1230,68 +1314,73 @@ namespace VictoryLauncher
 
         private void ComputeLayout()
         {
-            int pad = S(22);
-            int w = ClientSize.Width - pad * 2;
+            int pad = S(24);
+            int w = ClientSize.Width - pad * 2; // ~852
 
-            // Language flag switcher in top-right header
-            int flagBtnW = S(54);
+            // Top Nav Bar: Nav links on left, Language flags & Rockstar emblem on right
+            int navY = S(14);
+            _btnControls = new Rectangle(pad, navY, S(86), S(24));
+            _btnShaders  = new Rectangle(pad + S(90), navY, S(74), S(24));
+            _btnLogs     = new Rectangle(pad + S(168), navY, S(64), S(24));
+
+            int flagBtnW = S(52);
             int flagBtnH = S(24);
-            _langEnRect = new Rectangle(ClientSize.Width - pad - flagBtnW, S(16), flagBtnW, flagBtnH);
-            _langPtRect = new Rectangle(_langEnRect.X - S(6) - flagBtnW, S(16), flagBtnW, flagBtnH);
+            int emblemW = S(32);
+            _langEnRect = new Rectangle(ClientSize.Width - pad - emblemW - S(10) - flagBtnW, navY, flagBtnW, flagBtnH);
+            _langPtRect = new Rectangle(_langEnRect.X - S(6) - flagBtnW, navY, flagBtnW, flagBtnH);
 
-            // Engine 1 / Engine 2 / Engine 3 elevated cards
-            int engY = S(84);
-            int engGap = S(8);
+            // Hero CTA & Framed GTA VI Cover Art inside the 228px Sunset Hero
+            _btnPlay = new Rectangle(pad, S(162), S(278), S(42));
+            _coverRect = new Rectangle(ClientSize.Width - pad - S(146), S(58), S(146), S(146));
+
+            // Engine Selector Cards (Row 1 below Hero)
+            int engY = S(254);
+            int engGap = S(10);
             int engW = (w - engGap * 2) / 3;
             _eng1Rect = new Rectangle(pad, engY, engW, S(46));
             _eng2Rect = new Rectangle(pad + engW + engGap, engY, engW, S(46));
             _eng3Rect = new Rectangle(pad + (engW + engGap) * 2, engY, w - (engW + engGap) * 2, S(46));
 
-            // Clickable Version Selector Bar (opens floating dropdown)
-            int verY = engY + S(64);
+            // Version Selector Dropdown Bar
+            int verY = engY + S(62);
             _verBarRect = new Rectangle(pad, verY, w, S(40));
             ComputeDropdownLayout();
 
-            // Presets area (5 sleek cards)
+            // Lower Two-Column Deck: Presets (Left 452px) & Options + Game Path (Right 384px)
+            int deckY = verY + S(62);
+            int leftW = S(452);
+            int colGap = S(16);
+            int rightX = pad + leftW + colGap;
+            int rightW = ClientSize.Width - pad - rightX;
+
             var presets = ActivePresets;
             _presetRects = new Rectangle[presets.Count];
-            int pY = verY + S(60);
             for (int i = 0; i < presets.Count; i++)
             {
-                _presetRects[i] = new Rectangle(pad, pY + i * S(46), w, S(41));
+                _presetRects[i] = new Rectangle(pad, deckY + i * S(47), leftW, S(42));
             }
 
-            // Options card (rounded container with modern pill toggle switches)
-            int optCardY = pY + 5 * S(46) + S(8);
-            int optCardH = S(123);
-            _optCardRect = new Rectangle(pad, optCardY, w, optCardH);
+            // Right Column: Game Path Box + Options Card
+            int cardH = 5 * S(47) - S(5); // Matches 5 preset rows cleanly (~230px)
+            _optCardRect = new Rectangle(rightX, deckY, rightW, cardH);
 
-            int innerPad = S(12);
-            int innerW = w - innerPad * 2;
-            int colW = (innerW - S(16)) / 2;
-            int col1X = pad + innerPad;
-            int col2X = col1X + colW + S(16);
-            int row1Y = optCardY + S(10);
-            int row2Y = optCardY + S(37);
-            int row3Y = optCardY + S(64);
-            int row4Y = optCardY + S(91);
+            int inPad = S(14);
+            int inW = rightW - inPad * 2;
+            int inX = rightX + inPad;
 
-            _chkUnified = new Rectangle(col1X, row1Y, colW, S(24));
-            _chkBoost = new Rectangle(col2X, row1Y, colW, S(24));
-            _chkLite = new Rectangle(col1X, row2Y, colW, S(24));
-            _chkHud = new Rectangle(col2X, row2Y, colW, S(24));
-            _chkDiscord = new Rectangle(col1X, row3Y, colW - S(62), S(24));
-            _btnDiscordCfg = new Rectangle(col1X + colW - S(58), row3Y + S(1), S(56), S(22));
-            _chkClose = new Rectangle(col2X, row3Y, colW, S(24));
-            _chkFrameGen = new Rectangle(col1X, row4Y, colW, S(24));
-            _btnGamePath = new Rectangle(col2X, row4Y + S(1), colW, S(22));
+            _gameCardRect = new Rectangle(inX, deckY + S(11), inW, S(34));
+            _btnGamePath = new Rectangle(_gameCardRect.Right - S(94), _gameCardRect.Y + S(5), S(88), S(24));
 
-            // Bottom action bar
-            int btnY = optCardY + optCardH + S(14);
-            _btnControls = new Rectangle(pad, btnY, S(102), S(40));
-            _btnShaders = new Rectangle(pad + S(108), btnY, S(82), S(40));
-            _btnLogs = new Rectangle(pad + S(196), btnY, S(68), S(40));
-            _btnPlay = new Rectangle(ClientSize.Width - pad - S(278), btnY, S(278), S(40));
+            int togStartY = _gameCardRect.Bottom + S(10);
+            int togStep = S(24);
+            _chkUnified  = new Rectangle(inX, togStartY + 0 * togStep, inW, S(22));
+            _chkBoost    = new Rectangle(inX, togStartY + 1 * togStep, inW, S(22));
+            _chkLite     = new Rectangle(inX, togStartY + 2 * togStep, inW, S(22));
+            _chkHud      = new Rectangle(inX, togStartY + 3 * togStep, inW, S(22));
+            _chkClose    = new Rectangle(inX, togStartY + 4 * togStep, inW, S(22));
+            _chkDiscord  = new Rectangle(inX, togStartY + 5 * togStep, inW - S(64), S(22));
+            _btnDiscordCfg = new Rectangle(inX + inW - S(58), togStartY + 5 * togStep, S(58), S(22));
+            _chkFrameGen = new Rectangle(inX, togStartY + 6 * togStep, inW, S(22));
         }
 
         private void ComputeDropdownLayout()
@@ -1319,6 +1408,41 @@ namespace VictoryLauncher
             }
         }
 
+        private static void DrawCoverImage(Graphics g, Image img, Rectangle dst)
+        {
+            if (img == null || dst.Width <= 0 || dst.Height <= 0) return;
+            float srcRatio = (float)img.Width / img.Height;
+            float dstRatio = (float)dst.Width / dst.Height;
+            RectangleF srcRect;
+            if (srcRatio > dstRatio)
+            {
+                float sw = img.Height * dstRatio;
+                srcRect = new RectangleF((img.Width - sw) * 0.5f, 0f, sw, img.Height);
+            }
+            else
+            {
+                float sh = img.Width / dstRatio;
+                srcRect = new RectangleF(0f, (img.Height - sh) * 0.35f, img.Width, sh);
+            }
+            var oldMode = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(img, dst, srcRect, GraphicsUnit.Pixel);
+            g.InterpolationMode = oldMode;
+        }
+
+        private void DrawVicePalmFallback(Graphics g, Rectangle hero)
+        {
+            using (var sunGrad = new LinearGradientBrush(hero, Color.FromArgb(72, 34, 96), Color.FromArgb(204, 88, 128), 90f))
+                g.FillRectangle(sunGrad, hero);
+            using (var sunBrush = new SolidBrush(Color.FromArgb(145, 255, 198, 92)))
+                g.FillEllipse(sunBrush, hero.Width - S(300), S(42), S(118), S(118));
+            using (var sil = new SolidBrush(Color.FromArgb(170, 14, 16, 26)))
+            {
+                g.FillRectangle(sil, hero.Width - S(42), S(88), S(8), hero.Height - S(88));
+                g.FillRectangle(sil, S(48), S(112), S(7), hero.Height - S(112));
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -1326,82 +1450,154 @@ namespace VictoryLauncher
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             Color engAccent = (_engine == 3) ? UiTheme.Green : ((_engine == 1) ? UiTheme.Cyan : UiTheme.Pink);
+            int pad = S(24);
+            int heroH = S(234);
+            Rectangle heroRect = new Rectangle(0, 0, ClientSize.Width, heroH);
 
-            // Vice-City midnight glass header backdrop
-            Rectangle hdrRect = new Rectangle(0, 0, ClientSize.Width, S(68));
-            using (var hdrGrad = new LinearGradientBrush(hdrRect, Color.FromArgb(24, 18, 38), UiTheme.Bg, 90f))
-                g.FillRectangle(hdrGrad, hdrRect);
+            // 1. Full-bleed Vice City GTA VI Sunset Hero Banner
+            if (_splashArt != null)
+            {
+                DrawCoverImage(g, _splashArt, heroRect);
+            }
+            else
+            {
+                DrawVicePalmFallback(g, heroRect);
+            }
 
-            // Top 3px neon Vice gradient strip
+            // Atmospheric dusk scrim (readable left text + smooth fade into #0C0E13 body)
+            using (var leftScrim = new LinearGradientBrush(heroRect, Color.FromArgb(205, 12, 14, 22), Color.FromArgb(42, 12, 14, 22), 0f))
+                g.FillRectangle(leftScrim, heroRect);
+            using (var topScrim = new LinearGradientBrush(new Rectangle(0, 0, ClientSize.Width, S(54)), Color.FromArgb(170, 10, 12, 18), Color.FromArgb(0, 10, 12, 18), 90f))
+                g.FillRectangle(topScrim, 0, 0, ClientSize.Width, S(54));
+            Rectangle fadeRect = new Rectangle(0, S(128), ClientSize.Width, heroH - S(128));
+            using (var btmFade = new LinearGradientBrush(fadeRect, Color.FromArgb(0, 12, 14, 19), UiTheme.Bg, 90f))
+                g.FillRectangle(btmFade, fadeRect);
+
+            // Top 3px Vice neon accent bar
             using (var grad = new LinearGradientBrush(new Rectangle(0, 0, ClientSize.Width, S(3)), UiTheme.Pink, UiTheme.Cyan, 0f))
                 g.FillRectangle(grad, 0, 0, ClientSize.Width, S(3));
 
-            // Subtle header bottom divider
-            using (var divPen = new Pen(Color.FromArgb(28, 35, 50), 1f))
-                g.DrawLine(divPen, 0, S(67), ClientSize.Width, S(67));
-
-            int pad = S(22);
-            using (var fTitle = new Font("Segoe UI Semibold", 15.5f, FontStyle.Bold))
-            using (var fSub = new Font("Segoe UI", 8.0f))
-            using (var fSec = new Font("Segoe UI Semibold", 7.1f, FontStyle.Bold))
+            using (var fHero = new Font("Segoe UI Semibold", 22f, FontStyle.Bold))
+            using (var fHeroSub = new Font("Segoe UI Semibold", 9.6f, FontStyle.Bold))
+            using (var fSec = new Font("Segoe UI Semibold", 7.2f, FontStyle.Bold))
             using (var fItem = new Font("Segoe UI Semibold", 9.0f, FontStyle.Bold))
-            using (var fItemSub = new Font("Segoe UI", 7.8f))
-            using (var fPill = new Font("Segoe UI Semibold", 7.2f, FontStyle.Bold))
-            using (var fMicro = new Font("Segoe UI", 6.9f))
+            using (var fItemSub = new Font("Segoe UI", 7.7f))
+            using (var fPill = new Font("Segoe UI Semibold", 7.4f, FontStyle.Bold))
+            using (var fMicro = new Font("Segoe UI", 7.0f))
             using (var bTxt = new SolidBrush(UiTheme.Text))
             using (var bMut = new SolidBrush(UiTheme.Muted))
             using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
-                // Header brand
-                g.DrawString("GTA VI", fTitle, bTxt, pad, S(12));
-                float wGta = g.MeasureString("GTA VI", fTitle).Width;
-                using (var bAcc = new SolidBrush(engAccent))
-                    g.DrawString("VICTORY", fTitle, bAcc, pad + wGta - S(3), S(12));
+                // Top Bar Nav Pills (Controls / Shaders / Logs)
+                DrawGlassNavPill(g, _btnControls, _mouseCamera ? L10n.T("Controles •", "Controls •") : L10n.T("Controles", "Controls"), _hoverCtrl == 1, fPill, sfC);
+                DrawGlassNavPill(g, _btnShaders, "Shaders", _hoverCtrl == 2, fPill, sfC);
+                DrawGlassNavPill(g, _btnLogs, "Logs", _hoverCtrl == 3, fPill, sfC);
 
-                // Status badge pills in header subline
-                bool cacheOk = (_engine == 1 || _engine == 3) ? _cacheM1Ok : _cacheM2Ok;
-                int px = pad;
-                px = DrawHeaderBadge(g, px, S(42), "RX 6600 8GB", UiTheme.Cyan, fMicro, sfC) + S(6);
-                px = DrawHeaderBadge(g, px, S(42), "16GB RAM", UiTheme.Blue, fMicro, sfC) + S(6);
-                DrawHeaderBadge(
-                    g, px, S(42),
-                    cacheOk ? L10n.T("Shaders OK ✓", "Shaders OK ✓") : L10n.T("Cache Frio", "Cold Cache"),
-                    cacheOk ? UiTheme.Green : UiTheme.Amber, fMicro, sfC);
-
-                // Language switcher pills with vector flags
+                // Language flags + Rockstar Gold R★ Emblem on top-right
                 DrawLangButton(g, _langPtRect, true, !L10n.IsEn, _hoverCtrl == 5, fPill, sfC);
                 DrawLangButton(g, _langEnRect, false, L10n.IsEn, _hoverCtrl == 6, fPill, sfC);
+                Rectangle emblemR = new Rectangle(ClientSize.Width - pad - S(28), S(12), S(28), S(28));
+                using (var eb = new SolidBrush(Color.FromArgb(245, 196, 56)))
+                using (var epen = new Pen(Color.FromArgb(255, 232, 130), 1.3f))
+                using (var ef = new Font("Segoe UI Black", 10.5f, FontStyle.Bold))
+                using (var et = new SolidBrush(Color.FromArgb(16, 16, 20)))
+                {
+                    g.FillEllipse(eb, emblemR);
+                    g.DrawEllipse(epen, emblemR);
+                    g.DrawString("R★", ef, et, emblemR, sfC);
+                }
+
+                // Hero Left: GTA VI Brand, Engine Badge, Game Path, Hardware Badges, Big CTA Button
+                g.DrawString("GRAND THEFT AUTO", fHero, bTxt, pad, S(54));
+                float gtaW = g.MeasureString("GRAND THEFT AUTO", fHero).Width;
+                using (var bViGrad = new LinearGradientBrush(new Rectangle(pad + (int)gtaW, S(54), S(48), S(38)), UiTheme.Pink, UiTheme.Cyan, 45f))
+                    g.DrawString("VI", fHero, bViGrad, pad + gtaW - S(4), S(54));
+
+                var builds = ActiveBuilds;
+                BuildEntry activeBuild = (SelectedBuild >= 0 && SelectedBuild < builds.Count) ? builds[SelectedBuild] : builds[0];
+                string engName = _engine == 3 ? "RODRION-VI ZERO-COPY" : (_engine == 1 ? "MOTOR 1 · KLBF LAB 39" : "MOTOR 2 · BIGCHEESE AMD");
+                using (var bEng = new SolidBrush(engAccent))
+                    g.DrawString(engName + "  ·  " + activeBuild.Name, fHeroSub, bEng, pad + S(2), S(97));
+
+                bool cacheOk = (_engine == 1 || _engine == 3) ? _cacheM1Ok : _cacheM2Ok;
+                int px = pad + S(2);
+                px = DrawHeaderBadge(g, px, S(122), "Ryzen 5 4500", UiTheme.Slate, fMicro, sfC) + S(6);
+                px = DrawHeaderBadge(g, px, S(122), "RX 6600 8GB ReBAR", UiTheme.Cyan, fMicro, sfC) + S(6);
+                px = DrawHeaderBadge(g, px, S(122), "16GB RAM", UiTheme.Blue, fMicro, sfC) + S(6);
+                DrawHeaderBadge(
+                    g, px, S(122),
+                    cacheOk ? L10n.T("27k Shaders ✓", "27k Shaders ✓") : L10n.T("Cache Frio", "Cold Cache"),
+                    cacheOk ? UiTheme.Green : UiTheme.Amber, fMicro, sfC);
+
+                string verTag = activeBuild.Name;
+                if (verTag.Length > 20) verTag = verTag.Substring(0, 19) + "…";
+                string playText = L10n.T("▶  JOGAR AGORA  ·  ", "▶  PLAY NOW  ·  ") + verTag;
+                DrawActionBtn(g, _btnPlay, playText, true, !_verDropdownOpen && _hoverCtrl == 0, sfC);
+
+                // Hero Right: Official GTA VI Framed Cover Card (from xbs_logo_480.png in game folder)
+                Rectangle covShadow = new Rectangle(_coverRect.X + S(4), _coverRect.Y + S(6), _coverRect.Width, _coverRect.Height);
+                using (var sp = UiTheme.RoundedRect(covShadow, S(12)))
+                using (var sb = new SolidBrush(Color.FromArgb(165, 0, 0, 0)))
+                    g.FillPath(sb, sp);
+
+                using (var cp = UiTheme.RoundedRect(_coverRect, S(11)))
+                {
+                    var oldClip = g.Clip;
+                    g.SetClip(cp);
+                    if (_coverArt != null)
+                    {
+                        DrawCoverImage(g, _coverArt, _coverRect);
+                    }
+                    else
+                    {
+                        using (var cf = new LinearGradientBrush(_coverRect, Color.FromArgb(244, 63, 148), Color.FromArgb(34, 211, 238), 135f))
+                            g.FillRectangle(cf, _coverRect);
+                        using (var cfTxt = new Font("Segoe UI Black", 24f, FontStyle.Bold))
+                            g.DrawString("VI", cfTxt, Brushes.White, _coverRect, sfC);
+                    }
+                    Rectangle strip = new Rectangle(_coverRect.X, _coverRect.Bottom - S(22), _coverRect.Width, S(22));
+                    using (var stb = new SolidBrush(Color.FromArgb(200, 10, 12, 18)))
+                        g.FillRectangle(stb, strip);
+                    g.DrawString("XBOX SERIES · 1.0.2.1", fMicro, bTxt, strip, sfC);
+                    g.Clip = oldClip;
+
+                    using (var framePen = new Pen(Color.FromArgb(180, UiTheme.Pink), 1.6f))
+                        g.DrawPath(framePen, cp);
+                }
+
+                // Divider separating Hero & Control Deck
+                using (var divPen = new Pen(Color.FromArgb(36, 44, 62), 1f))
+                    g.DrawLine(divPen, pad, S(233), ClientSize.Width - pad, S(233));
 
                 // Section 0: Engine Selector
-                g.DrawString(L10n.T("SELECIONAR MOTOR", "SELECT ENGINE"), fSec, bMut, pad, S(70));
+                g.DrawString(L10n.T("SELECIONAR MOTOR", "SELECT ENGINE"), fSec, bMut, pad, S(239));
                 DrawEngineCard(
                     g, _eng1Rect,
                     L10n.T("MOTOR 1 · KLBF", "ENGINE 1 · KLBF"),
-                    "v2.6.0 • Estável",
+                    "Lab 39 v2.6.0 • Estável",
                     "", UiTheme.Cyan, _engine == 1, _hoverCtrl == 7, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng2Rect,
                     L10n.T("MOTOR 2 · AMD", "ENGINE 2 · AMD"),
-                    "BigCheese • FSR3",
+                    "BigCheese v2.0 • FSR3",
                     "", UiTheme.Pink, _engine == 2, _hoverCtrl == 8, fItem, fMicro, fMicro, sfC);
                 DrawEngineCard(
                     g, _eng3Rect,
-                    "RODRION-VI",
-                    "v2.7 • Estável",
+                    "MOTOR 3 · RODRION-VI",
+                    "v2.7.2 • Renderer 6 + MemStack",
                     L10n.T("NOVO", "NEW"), UiTheme.Green, _engine == 3, _hoverCtrl == 17, fItem, fMicro, fMicro, sfC);
 
-                // Section 1: Clickable Version Dropdown Bar
-                var builds = ActiveBuilds;
+                // Section 1: Version Selector Bar
                 string verHeader = _engine == 3
-                    ? L10n.T("VERSÃO DO RODRION-VI ZERO-COPY (CLIQUE PARA ESCOLHER)", "RODRION-VI ZERO-COPY VERSION (CLICK TO CHOOSE)")
+                    ? L10n.T("VERSÃO DO RODRION-VI (CLIQUE PARA ESCOLHER)", "RODRION-VI VERSION (CLICK TO CHOOSE)")
                     : (_engine == 1
                         ? L10n.T("VERSÃO DO MOTOR 1 (CLIQUE PARA ESCOLHER)", "ENGINE 1 VERSION (CLICK TO CHOOSE)")
                         : L10n.T("VERSÃO DO MOTOR 2 (CLIQUE PARA ESCOLHER)", "ENGINE 2 VERSION (CLICK TO CHOOSE)"));
-                g.DrawString(verHeader, fSec, bMut, pad, S(135));
+                g.DrawString(verHeader, fSec, bMut, pad, S(302));
                 DrawVersionSelectorBar(g, builds, engAccent, fItem, fItemSub, fPill, fMicro, sfC);
 
-                // Section 2: Presets
-                g.DrawString(L10n.T("PERFIL GRÁFICO", "GRAPHICS PRESET"), fSec, bMut, pad, S(194));
+                // Section 2 (Left): Graphics Presets
+                g.DrawString(L10n.T("PERFIL GRÁFICO", "GRAPHICS PRESET"), fSec, bMut, pad, S(364));
                 var presets = ActivePresets;
                 for (int i = 0; i < _presetRects.Length; i++)
                 {
@@ -1422,8 +1618,8 @@ namespace VictoryLauncher
                     if (sel)
                     {
                         Rectangle bar = new Rectangle(r.X + S(2), r.Y + S(7), S(3), r.Height - S(14));
-                        using (var grad = new LinearGradientBrush(bar, UiTheme.Pink, UiTheme.Cyan, 90f))
-                            g.FillRectangle(grad, bar);
+                        using (var gradBar = new LinearGradientBrush(bar, UiTheme.Pink, UiTheme.Cyan, 90f))
+                            g.FillRectangle(gradBar, bar);
                     }
 
                     g.DrawString(L10n.IsEn ? pItem.TitleEn : pItem.TitlePt, fItem, bTxt, r.X + S(14), r.Y + S(4));
@@ -1431,7 +1627,7 @@ namespace VictoryLauncher
 
                     string tag = L10n.IsEn ? pItem.TagEn : pItem.TagPt;
                     int tw = (int)g.MeasureString(tag, fPill).Width + S(14);
-                    Rectangle tr = new Rectangle(r.Right - tw - S(10), r.Y + S(10), tw, S(20));
+                    Rectangle tr = new Rectangle(r.Right - tw - S(10), r.Y + S(11), tw, S(20));
                     using (var tp = UiTheme.RoundedRect(tr, S(10)))
                     using (var tb = new SolidBrush(Color.FromArgb(30, pItem.TagColor)))
                     using (var tpen = new Pen(Color.FromArgb(95, pItem.TagColor), 1f))
@@ -1443,28 +1639,47 @@ namespace VictoryLauncher
                     }
                 }
 
-                // Section 3: Rounded Options Card with modern sliding pill switches
+                // Section 3 (Right): Game Path + Options Card
+                g.DrawString(L10n.T("CAMINHO DO JOGO E OPÇÕES", "GAME PATH & OPTIONS"), fSec, bMut, _optCardRect.X, S(364));
                 using (var cardPath = UiTheme.RoundedRect(_optCardRect, S(10)))
-                using (var cb = new SolidBrush(Color.FromArgb(16, 19, 26)))
+                using (var cb = new SolidBrush(Color.FromArgb(16, 19, 27)))
                 using (var cp = new Pen(UiTheme.Border, 1f))
                 {
                     g.FillPath(cb, cardPath);
                     g.DrawPath(cp, cardPath);
                 }
 
+                // Game executable selector box
+                bool gameOk = !string.IsNullOrEmpty(_gameExePath) && File.Exists(_gameExePath);
+                string folderName = "";
+                try { folderName = Path.GetFileName(Path.GetDirectoryName(_gameExePath) ?? ""); } catch { }
+                if (folderName.Length > 26) folderName = folderName.Substring(0, 24) + "..";
+                using (var gPath = UiTheme.RoundedRect(_gameCardRect, S(7)))
+                using (var gFill = new SolidBrush(UiTheme.Surface))
+                using (var gPen = new Pen(gameOk ? Color.FromArgb(90, UiTheme.Green) : UiTheme.Amber, 1f))
+                {
+                    g.FillPath(gFill, gPath);
+                    g.DrawPath(gPen, gPath);
+                }
+                string gameLbl = gameOk ? ("✓ " + folderName) : L10n.T("⚠ Selecione game_scarlett_master.exe", "⚠ Select game_scarlett_master.exe");
+                using (var bGame = new SolidBrush(gameOk ? UiTheme.Text : UiTheme.Amber))
+                    g.DrawString(gameLbl, fItemSub, bGame, _gameCardRect.X + S(10), _gameCardRect.Y + S(9));
+                DrawMiniPill(g, _btnGamePath, L10n.T("Procurar...", "Browse..."), gameOk ? UiTheme.Cyan : UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 18, true, sfC);
+
+                // Clean aligned toggles
                 bool isM1 = (_engine == 1 || _engine == 3);
                 if (isM1)
                 {
                     DrawToggle(g, _chkUnified, _unifiedMemory, L10n.T("Memória Unificada (Tiled)", "Unified Memory (Tiled)"), UiTheme.Cyan, !_verDropdownOpen && _hoverCtrl == 10, true);
-                    DrawToggle(g, _chkBoost, _cpuGpuBoost, L10n.T("Boost CPU↔GPU (v2.3)", "CPU↔GPU Boost (v2.3)"), UiTheme.Green, !_verDropdownOpen && _hoverCtrl == 11, true);
+                    DrawToggle(g, _chkBoost, _cpuGpuBoost, L10n.T("Boost CPU↔GPU + MemStack", "CPU↔GPU Boost + MemStack"), UiTheme.Green, !_verDropdownOpen && _hoverCtrl == 11, true);
                     DrawToggle(g, _chkLite, _liteGraphics, L10n.T("Modo Gráfico Leve", "Lite Graphics Mode"), UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 12, true);
                     DrawToggle(g, _chkHud, _enableHud, L10n.T("HUD de FPS", "FPS Overlay HUD"), UiTheme.Cyan, !_verDropdownOpen && _hoverCtrl == 13, true);
+                    DrawToggle(g, _chkClose, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 15, true);
                     string rpcLbl = _discordRpc && string.IsNullOrEmpty(_discordAppId)
                         ? L10n.T("Discord RPC (sem ID)", "Discord RPC (no ID)")
                         : "Discord Rich Presence";
                     DrawToggle(g, _chkDiscord, _discordRpc, rpcLbl, UiTheme.Blurple, !_verDropdownOpen && _hoverCtrl == 14, true);
                     DrawMiniPill(g, _btnDiscordCfg, string.IsNullOrEmpty(_discordAppId) ? "Set ID" : "ID ✓", UiTheme.Blurple, !_verDropdownOpen && _hoverCtrl == 4, true, sfC);
-                    DrawToggle(g, _chkClose, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 15, true);
                     DrawToggle(g, _chkFrameGen, _frameGen, L10n.T("FSR FrameGen (só 30+ FPS)", "FSR FrameGen (30+ FPS only)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 16, true);
                 }
                 else
@@ -1473,44 +1688,39 @@ namespace VictoryLauncher
                     DrawToggle(g, _chkBoost, _seriesX, L10n.T("Perfil Series X (mais RAM)", "Series X Profile (more RAM)"), UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 11, true);
                     DrawToggle(g, _chkLite, _enableHud, L10n.T("Painel F3 (FPS / VRAM)", "F3 Overlay (FPS / VRAM)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 12, true);
                     DrawToggle(g, _chkHud, _closeOnLaunch, L10n.T("Fechar ao Jogar", "Close on Launch"), UiTheme.Slate, !_verDropdownOpen && _hoverCtrl == 13, true);
-                    DrawToggle(g, _chkFrameGen, _frameGen, L10n.T("FSR FrameGen 3 (só 30+ FPS)", "FSR FrameGen 3 (30+ FPS only)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 16, true);
-                    using (var fHint = new Font("Segoe UI", 7.6f))
-                        g.DrawString(
-                            L10n.T("Dica: no BigCheese use F3 (FPS/VRAM) • F6 (Mouse Câmera) • F5 (Pé/Carro)", "Tip: in BigCheese press F3 (FPS/VRAM) • F6 (Mouse Cam) • F5 (Foot/Drive)"),
-                            fHint, bMut, _chkDiscord.X, _chkDiscord.Y + S(4));
+                    DrawToggle(g, _chkClose, _frameGen, L10n.T("FSR FrameGen 3 (só 30+ FPS)", "FSR FrameGen 3 (30+ FPS only)"), UiTheme.Pink, !_verDropdownOpen && _hoverCtrl == 16, true);
+                    g.DrawString(
+                        L10n.T("BigCheese: F3 (FPS) • F6 (Mouse) • F5 (Pé/Carro)", "BigCheese: F3 (FPS) • F6 (Mouse) • F5 (Foot/Drive)"),
+                        fMicro, bMut, _chkDiscord.X, _chkDiscord.Y + S(4));
                 }
 
-                // Game executable path selector pill (Row 4 Col 2, all 3 engines)
-                bool gameOk = !string.IsNullOrEmpty(_gameExePath) && File.Exists(_gameExePath);
-                string folderName = "";
-                try { folderName = Path.GetFileName(Path.GetDirectoryName(_gameExePath) ?? ""); } catch { }
-                if (folderName.Length > 18) folderName = folderName.Substring(0, 16) + "..";
-                string gameBtnLbl = gameOk
-                    ? L10n.T("Jogo ✓ ", "Game ✓ ") + folderName
-                    : L10n.T("Definir Caminho do Jogo...", "Set Game Path...");
-                DrawMiniPill(g, _btnGamePath, gameBtnLbl, gameOk ? UiTheme.Green : UiTheme.Amber, !_verDropdownOpen && _hoverCtrl == 18, true, sfC);
+                // Bottom Status Strip
+                string footer = !string.IsNullOrEmpty(_status)
+                    ? _status
+                    : (gameOk ? L10n.T("Executável pronto: ", "Executable ready: ") + _gameExePath : L10n.T("Defina o executável do jogo para iniciar.", "Set the game executable to launch."));
+                using (var bSt = new SolidBrush(!string.IsNullOrEmpty(_status) ? engAccent : UiTheme.Muted))
+                    g.DrawString(footer, fMicro, bSt, pad, S(646));
 
-                // Section 4: Bottom Action Bar
-                DrawActionBtn(g, _btnControls, _mouseCamera ? L10n.T("Controles •", "Controls •") : L10n.T("Controles", "Controls"), false, !_verDropdownOpen && _hoverCtrl == 1, sfC);
-                DrawActionBtn(g, _btnShaders, "Shaders", false, !_verDropdownOpen && _hoverCtrl == 2, sfC);
-                DrawActionBtn(g, _btnLogs, "Logs", false, !_verDropdownOpen && _hoverCtrl == 3, sfC);
-
-                string verTag = (SelectedBuild >= 0 && SelectedBuild < builds.Count) ? builds[SelectedBuild].Name : "";
-                if (verTag.Length > 18) verTag = verTag.Substring(0, 17) + "…";
-                string playText = L10n.T("▶  JOGAR  ·  ", "▶  PLAY  ·  ") + verTag;
-                DrawActionBtn(g, _btnPlay, playText, true, !_verDropdownOpen && _hoverCtrl == 0, sfC);
-
-                if (!string.IsNullOrEmpty(_status))
-                {
-                    using (var bSt = new SolidBrush(UiTheme.Amber))
-                        g.DrawString(_status, fSub, bSt, pad, ClientSize.Height - S(20));
-                }
-
-                // Floating Version Dropdown Overlay (drawn LAST on top of everything)
+                // Version Dropdown Popup (drawn last, on top of everything)
                 if (_verDropdownOpen)
                 {
                     DrawVersionDropdownPopup(g, builds, engAccent, fItem, fMicro, fPill, sfC);
                 }
+            }
+        }
+
+        private void DrawGlassNavPill(Graphics g, Rectangle r, string txt, bool hov, Font f, StringFormat sf)
+        {
+            Color bg = hov ? Color.FromArgb(190, 38, 46, 66) : Color.FromArgb(135, 16, 20, 30);
+            Color bd = hov ? UiTheme.Cyan : Color.FromArgb(80, 148, 163, 184);
+            using (var p = UiTheme.RoundedRect(r, S(7)))
+            using (var bf = new SolidBrush(bg))
+            using (var pen = new Pen(bd, 1f))
+            using (var bt = new SolidBrush(hov ? UiTheme.Text : Color.FromArgb(220, 232, 244)))
+            {
+                g.FillPath(bf, p);
+                g.DrawPath(pen, p);
+                g.DrawString(txt, f, bt, r, sf);
             }
         }
 
@@ -1828,9 +2038,9 @@ namespace VictoryLauncher
             else if (_chkBoost.Contains(e.Location)) _hoverCtrl = 11;
             else if (_chkLite.Contains(e.Location)) _hoverCtrl = 12;
             else if (_chkHud.Contains(e.Location)) _hoverCtrl = 13;
+            else if (_chkClose.Contains(e.Location)) _hoverCtrl = (_engine == 1 || _engine == 3) ? 15 : 16;
             else if (_chkDiscord.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 14;
-            else if (_chkClose.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 15;
-            else if (_chkFrameGen.Contains(e.Location)) _hoverCtrl = 16;
+            else if (_chkFrameGen.Contains(e.Location) && (_engine == 1 || _engine == 3)) _hoverCtrl = 16;
             else if (_btnGamePath.Contains(e.Location)) _hoverCtrl = 18;
 
             Cursor = (_hoverPreset >= 0 || _hoverCtrl >= 0) ? Cursors.Hand : Cursors.Default;
@@ -1948,14 +2158,17 @@ namespace VictoryLauncher
                 else if (_chkBoost.Contains(e.Location)) { _seriesX = !_seriesX; SaveConfig(); Invalidate(); }
                 else if (_chkLite.Contains(e.Location)) { _enableHud = !_enableHud; SaveConfig(); Invalidate(); }
                 else if (_chkHud.Contains(e.Location)) { _closeOnLaunch = !_closeOnLaunch; SaveConfig(); Invalidate(); }
-                else if (_chkFrameGen.Contains(e.Location)) { _frameGen = !_frameGen; SaveConfig(); Invalidate(); }
+                else if (_chkClose.Contains(e.Location)) { _frameGen = !_frameGen; SaveConfig(); Invalidate(); }
             }
 
             if (_btnGamePath.Contains(e.Location)) { OpenGamePathDialog(); return; }
             if (_btnControls.Contains(e.Location)) { OpenControlsDialog(); }
             else if (_btnShaders.Contains(e.Location))
             {
-                string bat = (_engine == 1 || _engine == 3) ? Motor1PrecompileBat : Motor2PrecompileBat;
+                string gameDir = ResolveGameFolder();
+                string batName = (_engine == 1 || _engine == 3) ? "PreCompilar-Shaders-KLBF-Lab39-AMD.bat" : "PreCompilar-Shaders-BigCheese-AMD.bat";
+                string bat = !string.IsNullOrEmpty(gameDir) ? Path.Combine(gameDir, batName) : Path.Combine(GameDir, batName);
+                if (!File.Exists(bat)) bat = Path.Combine(Motor3Dir, batName);
                 if (File.Exists(bat))
                     Process.Start(new ProcessStartInfo { FileName = bat, WorkingDirectory = Path.GetDirectoryName(bat), UseShellExecute = true });
                 else { _status = L10n.T("Script de pré-compilação não encontrado.", "Precompile script not found."); Invalidate(); }
@@ -2042,6 +2255,7 @@ namespace VictoryLauncher
                 {
                     _gameExePath = ofd.FileName;
                     SaveConfig();
+                    ReloadGameArt();
                     try
                     {
                         string gameFolder = Path.GetDirectoryName(_gameExePath);

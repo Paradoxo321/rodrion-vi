@@ -1439,20 +1439,79 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
-fn give_back(v: Vec<u8>) {
+/// (Memory Light, from vix0e0e/VIctory-LITE) Snapshot buffer pool budget in bytes:
+/// `VICTORY_SNAPSHOT_POOL_MB` (1..=512 MiB; unset keeps legacy 512 MiB).
+fn snapshot_budget() -> (usize, bool) {
     const KEPT: usize = 512 << 20;
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb.clamp(1, 512) << 20)
+    });
+    match asked {
+        Some(mb) => (mb, true),
+        None => (KEPT, false),
+    }
+}
+
+fn snapshot_keep_count(capacities: impl Iterator<Item = usize>, max_count: usize, budget: usize, hard: bool) -> usize {
+    let (mut kept, mut total) = (0usize, 0usize);
+    for cap in capacities.take(max_count) {
+        total = total.saturating_add(cap);
+        if total > budget && (hard || kept > 0) {
+            break;
+        }
+        kept += 1;
+    }
+    kept
+}
+
+/// Called every second from `host::sweep`: drops excess snapshot buffers past
+/// `VICTORY_SNAPSHOT_POOL_MB` (or under tight RAM) so idle Vec buffers return to Windows.
+pub(crate) fn trim_snapshot_pool() {
+    let (mut budget, mut hard) = snapshot_budget();
+    if crate::residency::tight_ram() {
+        budget = budget.min(64 << 20);
+        hard = true;
+    }
+    if !hard {
+        return;
+    }
+    let Ok(mut pool) = POOL.try_lock() else { return };
+    let kept = snapshot_keep_count(pool.iter().map(|v| v.capacity()), 8, budget, true);
+    let gone = pool.split_off(kept);
+    drop(pool);
+    drop(gone);
+}
+
+/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
+/// of those the largest one and the next ones up to `VICTORY_SNAPSHOT_POOL_MB`.
+fn give_back(v: Vec<u8>) {
+    let (budget, hard) = snapshot_budget();
+    if hard && v.capacity() > budget {
+        return;
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    let kept = snapshot_keep_count(pool.iter().map(|v| v.capacity()), 8, budget, hard);
+    let gone = pool.split_off(kept);
+    drop(pool);
+    drop(gone);
+}
+
+#[cfg(test)]
+mod snapshot_budget_tests {
+    #[test]
+    fn keep_count_respects_budget_and_hard_flag() {
+        let caps = [300usize, 200, 100];
+        assert_eq!(super::snapshot_keep_count(caps.iter().copied(), 8, 250, false), 1);
+        assert_eq!(super::snapshot_keep_count(caps.iter().copied(), 8, 250, true), 0);
+        assert_eq!(super::snapshot_keep_count(caps.iter().copied(), 8, 600, true), 3);
+        assert_eq!(super::snapshot_keep_count(caps.iter().copied(), 2, 600, true), 2);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -2842,6 +2901,45 @@ pub(crate) fn evict_unused() {
     }
 }
 
+fn window_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+    })
+}
+
+/// (Memory Light, from vix0e0e/VIctory-LITE) `VICTORY_EXACT_TRIM=1`: single-view
+/// exact shadows idle for 45 s (10 s under tight RAM) are retired instead of waiting
+/// forever for the 256-entry LRU eviction.
+fn trim_exact_idle() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_TRIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let idle_ms = if crate::residency::tight_ram() || crate::residency::pressured() { 10_000 } else { 45_000 };
+    let gone: Vec<Arc<Shadow>> = {
+        let Ok(mut guard) = EXACT.try_lock() else { return };
+        let map = &mut guard.1;
+        let keys: Vec<_> = map
+            .iter()
+            .filter(|(_, (shadow, _))| {
+                Arc::strong_count(shadow) == 1
+                    && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), idle_ms, 4)
+                    && crate::host::references(&shadow.buffer) == 1
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        keys.into_iter().filter_map(|key| map.remove(&key).map(|(shadow, _)| shadow)).collect()
+    };
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    trim_exact_idle();
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
@@ -2851,7 +2949,10 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        if let Some(cap) = window_idle_ms() {
+            idle_ms = idle_ms.min(cap);
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -2877,6 +2978,7 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    trim_exact_idle();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the

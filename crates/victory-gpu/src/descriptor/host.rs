@@ -564,6 +564,13 @@ fn tabled_out() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_TEXTURES").is_none_or(|v| v != "1"))
 }
 
+/// `VICTORY_TABLED_REREAD=1`: a slot written after its first table read in a
+/// frame leaves the stale texture queue on a later table read in that frame.
+pub(crate) fn tabled_reread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_REREAD").is_some_and(|v| v == "1"))
+}
+
 /// What the queue of textures picked by index knows of a title slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
@@ -1682,12 +1689,22 @@ impl HostHeap {
     /// date, so the slot leaves the queue of textures picked by index; the
     /// caller makes the host slot in place ([`HostHeap::mirror`]), as the
     /// pass would have, for a shader that picks it by index all the same.
+    /// [`HostHeap::texture_slot_tabled`] with optional same-frame reread
+    /// removal (`VICTORY_TABLED_REREAD=1`).
+    pub(crate) fn texture_slot_tabled_reread(&self, index: u32, read: bool) {
+        self.tabled_in_as(index, read, crate::frame::current(), tabled_reread());
+    }
+
     pub(crate) fn texture_slot_tabled(&self, index: u32, read: bool) {
-        self.tabled_in(index, read, crate::frame::current());
+        self.tabled_in_as(index, read, crate::frame::current(), false);
+    }
+
+    fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+        self.tabled_in_as(index, read, frame, false);
     }
 
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
-    fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+    fn tabled_in_as(&self, index: u32, read: bool, frame: u64, reread: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(stamp) = self.tabled.get(index as usize) else {
             return;
@@ -1708,6 +1725,18 @@ impl HostHeap {
                     spared(1);
                     return;
                 }
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                if textures.take_out(index) {
+                    TABLED_WRITES[1].fetch_add(1, Relaxed);
+                }
+            }
+        } else if tabled_out() && reread {
+            // A slot written *after* being read through a table in the same frame
+            // should leave the stale queue on a later table read.  When queue_marks
+            // is off we cannot cheaply verify membership, so we try unconditionally
+            // (take_out is a no-op when the slot is absent).
+            let skip = queue_marks() && self.queued(index) != Some(true);
+            if !skip {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
                 if textures.take_out(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
@@ -4943,6 +4972,14 @@ mod tests {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+        // Same-frame reread takes a freshly re-queued slot back out when enabled.
+        heap.tabled_in_as(4, true, frame + 10, true);
+        heap.queue_texture(4, true, false, frame + 10);
+        assert_eq!(slots(frame + 10 + TABLED_GRACE), [4, 2]);
+        heap.tabled_in_as(4, true, frame + 10, false);
+        assert_eq!(slots(frame + 10 + TABLED_GRACE), [4, 2]);
+        heap.tabled_in_as(4, true, frame + 10, true);
+        assert_eq!(slots(u64::MAX), [2]);
     }
 
     #[test]

@@ -229,8 +229,12 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         }
     }
     h.free = joined;
+    static RELEASE_LAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let release_last = *RELEASE_LAST.get_or_init(|| {
+        std::env::var_os("VICTORY_TILE_IDLE_RELEASE").is_some_and(|v| v == "1")
+    });
     let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
+    if all_free && (pool.iter().flatten().count() > 1 || release_last) {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);

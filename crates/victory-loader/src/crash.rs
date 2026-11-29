@@ -384,8 +384,18 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    if let Some(f) = ON_FATAL.get() {
+        f();
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+}
+
+static ON_FATAL: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a lock-free cleanup callback run before reporting a fatal exception.
+pub fn on_fatal(f: fn()) {
+    let _ = ON_FATAL.set(f);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

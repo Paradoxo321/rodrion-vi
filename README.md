@@ -27,15 +27,17 @@ Tested on **Windows 11**, **AMD Radeon RX 6600 8 GB** (**Above 4G Decoding + SAM
 | **v2.4.0** | Motor 3 | `~111 ms` | `9.0 FPS` (13.4 peak) | — | — | 16 GB RAM & 6-core stability (`PROCESS_PRIO=0`, `HELPER_PRIORITY=0`), GDKX barriers, Whiplash Floor Shimmer Fix |
 | **v2.5.0** | Motor 3 | `~125 ms` | `8.0 FPS` (12.3 peak) | — | — | TRIDENT `GENERIC_READ` elision, `Rec` barrier coalesce, 32 MiB placement heaps, Fat-LTO |
 | **v2.7.0** | Motor 3 | `~148 ms` | `6.7 FPS` | `2.8 FPS` | `~34%` | Native **Renderer 6 (`VICTORY_UPSCALER=6`, `CS_TAA2_Resolve`)**, `texback.rs` memory-reuse guard (`cdb1b9ac`), `SKIP_WC_BACK=0`, `THIN=0` |
-| **v2.7.1** | **Motor 3** | **`126.2 ms`** | **`7.9 FPS`** (28 min run) | **`4.7 FPS`** (`+68%`) | **`59%`** (`+25 pts`) | White-screen fix (PC FSR fallback with Renderer 6), **`VICTORY_TEXTURE_LRU=1`**, dropped 30 s VRAM idle floor (**`0` VRAM texture refusals**, down from `17,000+`), per-backup scripts |
+| **v2.7.1** | Motor 3 | `126.2 ms` | `7.9 FPS` (28 min) | `4.7 FPS` (`+68%`) | `59%` | White-screen fix (PC FSR fallback + Renderer 6), `VICTORY_TEXTURE_LRU=1`, dropped 30 s VRAM idle floor (`0` VRAM refusals) |
+| **v2.7.2** | **Motor 3** | *pending* | *pending* | *pending* | *pending* | `alloc_retry` (4 s OOM backoff), full **Memory Light** 16 GB RAM stack (`SCRATCH_SPARE_MB=64`, `SNAPSHOT_POOL_MB=128`, `EXACT_TRIM=1`, `WINDOW_IDLE_MS=4000`, `LIBRARY_IDLE_MS=6000`, `TILE_IDLE_RELEASE=1`, `DSTORAGE_RAM_ACCOUNTING=1`), 8 GB VRAM headroom (`2048 MB` targets / `86%` room / `80%` keep), `TABLED_REREAD=1` anti-flicker, crash rumble stop |
 
 ### Three Engines Included in the Launcher (`launcher/Program.cs`)
 1. **Motor 1 — KLBF Lab 39 (`victory-klbf-lab39`):** Stable unified-memory baseline with Tiled Pool, GPU detile, and 27,131 pre-compiled PSOs.
 2. **Motor 2 — BigCheese AMD (`victory-bigcheese-amd`):** Alternative AMD FSR3 / Ambient Air backend.
-3. **Motor 3 — Rodrion-VI Zero-Copy (`victory-motor3`, `v2.7.1`):** Zero-copy `MemoryFabric`, native **Renderer 6 (`CS_TAA2_Resolve`)**, VRAM LRU eviction, GDKX barrier sanitization, Whiplash Floor Shimmer Fix, and guarded ocean `texback` readback.
+3. **Motor 3 — Rodrion-VI Zero-Copy (`victory-motor3`, `v2.7.2`):** Zero-copy `MemoryFabric`, native **Renderer 6 (`CS_TAA2_Resolve`)**, VRAM LRU + `PLACEMENT_SPARE=1`, full `Memory Light` 16 GB RAM trims + OOM retry allocator, `TABLED_REREAD=1` anti-flicker, GDKX barrier sanitization, Whiplash Floor Shimmer Fix, and guarded ocean `texback` readback.
 
-### Launcher Quality of Life
-- **Direct Game Path Selector:** Set `game_scarlett_master.exe` directly inside the launcher UI (Row 4) — automatically saved to `launcher-config.ini`, synced to `victory.toml`, and passed via `-GameExe` without manual file editing.
+### Launcher Quality of Life (`GTA6-Launcher.exe`)
+- **Vice City Hero Design:** Dynamically displays your local `xbs_splash.png` sunset backdrop and `xbs_logo_480.png` framed cover art directly from the configured game folder (zero copyrighted game assets stored in git).
+- **Direct Game Path Selector:** Set `game_scarlett_master.exe` directly inside the launcher UI — automatically saved to `launcher-config.ini`, synced to `victory.toml`, reloads cover art, and passes `-GameExe` to all engines without manual editing.
 - **Per-version Backup Isolation:** Selecting any backup version in the dropdown runs with its own matching script and flags.
 
 ---

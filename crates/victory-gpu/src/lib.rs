@@ -17,6 +17,8 @@
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(windows)]
+mod alloc_retry;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

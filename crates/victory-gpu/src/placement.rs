@@ -23,8 +23,16 @@ use windows::core::Interface;
 /// halves stranded VRAM fragmentation on 8 GB cards vs 64 MiB and lets
 /// large >8 MiB textures free 100% of their VRAM immediately on eviction).
 const HEAP: u64 = 32 << 20;
-/// Empty heaps kept for the next textures.
-const SPARE: usize = 2;
+/// Empty heaps kept for the next textures (`VICTORY_PLACEMENT_SPARE`, default 2).
+fn spare_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_PLACEMENT_SPARE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(2, |n| n.min(8))
+    })
+}
 /// Placement alignment of textures that are not render targets.
 const ALIGN: u64 = 64 << 10;
 
@@ -118,13 +126,14 @@ impl Heaps {
             }
         }
         let empty = |h: &Heap| h.free.get(&0) == Some(&HEAP);
+        let limit = spare_limit();
         let mut spare = 0;
         self.heaps.retain(|h| {
             if !empty(h) {
                 return true;
             }
             spare += 1;
-            spare <= SPARE
+            spare <= limit
         });
     }
 

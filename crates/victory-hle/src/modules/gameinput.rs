@@ -28,6 +28,19 @@ pub const READING_NOT_FOUND: HRESULT = 0x838A_0003_u32 as i32;
 pub const REFERENCE_TOO_OLD: HRESULT = 0x838A_0004_u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
+/// Zeroes all XInput rumble motors lock-free on fatal process termination.
+pub fn stop_rumble_on_crash() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::XboxController::{XINPUT_VIBRATION, XInputSetState};
+        let off = XINPUT_VIBRATION { wLeftMotorSpeed: 0, wRightMotorSpeed: 0 };
+        for slot in 0..4u32 {
+            // SAFETY: valid struct pointer; inactive slots simply fail cleanly.
+            unsafe { XInputSetState(slot, &off) };
+        }
+    }
+}
+
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
 const GAMEPAD_KIND: u32 = 0x4_0000;
