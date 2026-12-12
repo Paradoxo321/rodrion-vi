@@ -1,0 +1,15 @@
+/cache/
+/data/
+/logs/
+/screenshots/
+/bin/shader-replace/
+/bin/xess/
+/bin/fsr/
+/bin/dlss/
+/bin/D3D12/
+game-dir.txt
+launcher-lang.txt
+shader-cache-dir.txt
+*.zip
+*.exe
+*.dll

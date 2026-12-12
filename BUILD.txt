@@ -1,0 +1,25 @@
+larp.exe built 2026-12-12 for v1.2.8gb / Rodrion VI 2.1 (zero title shader recompile and zero D3D12 PSO blob cache invalidation vs v1.2.6gb / v1.2.7gb; 57/57 larp-shader files, shader_cache.rs, and pipeline\host.rs byte-identical):
+
+- Ray Tracing VRAM Optimizer (`crates\larp-gpu\src\rt.rs`):
+  - Adaptive `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY` via `LARP_RT_MINIMIZE_MEMORY` (`host_inputs`, defaulting ON on `< 9 GiB` DXGI-budget / 8 GB GPUs) across `prebuild`, `size_job`, `build`, and `PERFORM_UPDATE`.
+  - Adaptive prebuilt BLAS `Slab` size (`SLAB_SMALL = 2 MiB` on `< 9 GiB` GPUs vs `SLAB_LARGE = 4 MiB` on larger GPUs) to halve slab fragmentation waste.
+  - Adaptive positions sparse pool ceiling (`POOL_MB_SMALL = 256 MiB` on `< 9 GiB` GPUs vs `POOL_MB = 512 MiB`, overrideable via `LARP_RT_POSITIONS_MB`).
+- Dynamic Descriptor Allocator Wrap-Around Fix (`crates\larp-gpu\src\descriptor\host.rs`):
+  - Ported from `VGLALALA/vodka-rdna` commit `66a9a94`: `SlotBitset::find_free_run` second scan reaches `(next + n - 1).min(self.len)` so free descriptor runs straddling `next` are always found.
+- Hardware Auto-Scaling & RDNA 4 / Default Config (`bin\launch.ps1`, `options.ini`):
+  - True 64-bit GPU VRAM registry detection (`HardwareInformation.qwMemorySize`) + `[Environment]::ProcessorCount`.
+  - `stream_budget = auto` (`3500 MB` on `< 10 GB` VRAM, full `6236 MB` Series X pool on `>= 10 GB` VRAM).
+  - `texheap_mb = auto` (`16` MB on `< 10 GB` VRAM, `32` MB on `>= 10 GB` VRAM).
+  - `subrender_workers = auto` (`5` on `<= 12` CPU threads, `default` = 8 workers on `> 12` CPU threads).
+  - `fsr_fg_version = 3.1` default (prevents 105 ms RDNA 4 / RX 9000 `DEVICE_REMOVED` crash on FSR FG 4.0.2).
+  - `xess_fg = 2` default (Intel XeSS FG SDK v3.0.2 active by default) + `frame_rate = 60` + `ray_tracing = off`.
+  - External / old-version shader cache linking via `shader-cache-dir.txt` (`LARP_CACHE_DIR`).
+- Native Rendered WPF GUI Launcher (`Rodrion-Launcher.exe`):
+  - Frameless dark Vice City neon WPF GUI (PT-BR / EN / RU) with hardware auto-detection, easy F10 Graphics & Mode configurator (`data\7952987A\settings.ini`), System/Engine configurator (`options.ini`), Old-Version Shader Cache Importer (Instant Link or Copy + Save import), and Mode/Hotkey guide.
+- Preserved from v1.2.7gb / v1.2.6gb:
+  - F6 PNG screenshot capturing F9 performance overlay (`host.rs`), `dstorage` overlapped I/O + 48 MiB staging + 6 workers (`<= 16 GiB`), mip-tier LRU eviction, VIKit v0.2.0 CPU hot-paths, VODKA v0.5.5 `warm-manifest-v1.bin` + `#239` compile RAM guard, `#1816` alias-pool overlap limit, `#5464` RT `PERFORM_UPDATE` validation, Analog `R=LT`/`U=RT` triggers, and Traffic/Crowd Density sliders (`50%` only in `Mode = Lite`).
+
+; Windows x64, MSVC (-C target-cpu=x86-64-v3, fat LTO).
+; bin\larp.exe: 14582272 bytes, SHA-256 81FBE4CB8A56E96B83357E8461176144BEEFB5D092174EC4170B7E80DE82AF83
+; Rodrion-Launcher.exe: 93696 bytes (.NET Framework x64 WPF, --self-test passed)
+; cargo test --workspace: 520 passed, 0 failed, 22 ignored.
