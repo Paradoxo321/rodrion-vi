@@ -1,0 +1,9 @@
+﻿/cache/
+/data/
+/logs/
+/screenshots/
+game-dir.txt
+launcher-lang.txt
+*.zip
+*.exe
+*.dll

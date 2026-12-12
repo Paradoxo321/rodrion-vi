@@ -1,0 +1,16 @@
+larp.exe built 2026-12-11 for v1.2.6gb (zero title shader recompile and zero D3D12 PSO blob cache invalidation vs v1.2.3gb / v1.2.4gb / v1.2.5gb; 57/57 larp-shader files, shader_cache.rs, pipeline\host.rs, and larp-game\settings.rs byte-identical):
+- VIKit v0.2.0 Pure CPU Hot-Path Pack (zero shader edits):
+  - `crates\larp-gpu\src\draw.rs`: implemented `carry_run` / `fast_stand_on` (`LARP_FAST_STAND=0` disables) in `State::stand()` for fast tight-loop carry of unchanged table entries (`Own::None` / `Own::Place`).
+  - `crates\larp-gpu\src\barriers.rs`: reused thread-local `SCRATCH` buffer in `coalesce_globals` to eliminate per-call heap allocations.
+  - `crates\larp-gpu\src\texevents.rs`: single-lock fast return in `take()` when uploads, mirrors, and unbinds are all empty.
+  - `crates\larp-gpu\src\heapfeed.rs`: cache-line aligned `#[repr(align(128))]` on `struct Shard` to avoid false sharing across sharded upload locks.
+- VODKA v0.5.5 Warm Pipeline Manifest + v0.5.4 Compile RAM Guard (`#239` / PR `#209`):
+  - Added `crates\larp-gpu\src\pipeline\manifest.rs` (`warm-manifest-v1.bin`, `LARP_WARM_MANIFEST`) wired through `pipeline.rs`, `shader_replace.rs` (`identity`), `pipeline\samplers.rs` (`take_run_own`, `identity`), `pipeline\blobs.rs` (`on_disk`, `entries_dir`, `take_last_name`, `flush` on `save_created`), and `pipeline\make.rs` (`warm_or_make` skipping unasked cached non-`drawn_before` graphics pipelines without shader translation or root signature rebuild).
+  - Updated `wait_for_commit_headroom` in `pipeline\make.rs` to monitor both virtual commit and physical RAM (`2 GiB` low / `3 GiB` resume) before `next()` pops queued jobs while `bulk_building()`, preserving `avail_commit_bytes` for `blobs.rs`.
+- VODKA v0.5.3 Visual Halo & RT Update Fixes:
+  - `crates\larp-gpu\src\poolheap.rs`: bounded alias-pool host overlaps to common console bytes (`LARP_ALIAS_OVERLAP_LIMIT`, `#1816`) defaulting OFF on `< 9 GiB` DXGI-budget / 8 GB GPUs (saving ~688 MB of pinned alias-pool VRAM: `596 MB` vs `1284 MB`) and ON for larger GPUs, while preserving `alias_pool()` `Priority::Critical`.
+  - `crates\larp-gpu\src\rt.rs`: validated `build_flags` and geometry/instance signature (`update_compatible`, `geom_signature`, `#5464`) before allowing in-place `PERFORM_UPDATE` builds, and fixed `rt::activity()` so the F9 overlay accurately shows `RT: off` when `LARP_RAY_TRACING=off`.
+- Preserved from v1.2.5gb / v1.2.4gb / v1.2.3gb (no Ray Tracing option added to F10): `dstorage` overlapped I/O + 48 MiB staging + 6 workers (`<= 16 GiB`) + normal thread priority, `mips.rs` C40 mip-tier eviction + C37 headroom scaling, 2 foreground PSO workers (`0..2`) after `drawn` hold, `HEAT_HAZE` pass skip, `#3372` bounded 1 s `wait_card` polling, `#5210` `xgamesave`, `#2676` `cardmem` over-budget telemetry, Intel XeSS FG v3.0.2 (`submitted_as`), deferred MT `thin.rs` command lists, F10 Traffic & Crowd Density sliders (`50%` only in `Mode = Lite`), `20` FPS cap, F6 screenshot, Analog `R=LT`/`U=RT` triggers, F9 `stream_budget`, `even_pacing` + FSR FG, `x86-64-v3`, and `ray_tracing = off` default in `options.ini`.
+; Windows x64, MSVC (-C target-cpu=x86-64-v3, fat LTO).
+; bin\larp.exe: 14538240 bytes, SHA-256 07C37BCB3ECC7C5F71BAFF9553C05944ED022B8A1DFCBFA303016666E5A8190A
+; cargo test --workspace: 510 passed, 0 failed, 22 ignored.
